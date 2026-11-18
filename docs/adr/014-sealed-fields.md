@@ -80,6 +80,17 @@ PUT /v1/event-types
 | Gone when the subject is erased | yes | yes | no |
 | Refold after erasure | needed | not needed | — |
 
+**Who may read what.** A service token reads `personal` by default. It reads
+`sensitive` or `secret` only when it carries the claim
+`seal_read: ["sensitive", "secret"]` (either or both). The claim is set by
+whoever signs the token, like `type: "service"` in ADR-003; it is not a policy
+rule, because policies are control-plane data that the same service token can
+rewrite, which would let a service grant itself. In `none` mode every class is
+readable. A **user token never decrypts** `sensitive` or `secret`: its queries
+get the marker, and the owning app, holding a granted service token, reads and
+relays under its own rules (ADR-005; foldbase is not browser-facing).
+`personal` columns stay visible to user tokens under the row policy, as today.
+
 One key per subject *per class* lets a person's sensitive data be erased on
 its own (consent withdrawn) while the account stays. A class is added only
 when its behavior differs; an "identifier" class for emails was considered and
@@ -230,13 +241,16 @@ Legal questions (lawful basis, retention periods, whether a subject id left
 in `SubjectErased` is acceptable) belong to compliance and are not decided
 here.
 
-## Open questions
+## Deferred
 
-1. How a service token is granted `sensitive` / `secret` reads (a claim, or a
-   policy rule).
-2. Whether user-token queries may ever decrypt a `sensitive` column.
-3. A blind index for equality search on sealed columns.
-4. A hash chain over `events`, which this design makes possible.
+- **Blind index** for equality search on sealed columns. Nothing needs it:
+  fields that are searched (an email) are `personal` and plaintext in the read
+  table. It also leaks equality and would need its own cleanup on erasure. It
+  can be added later as a sibling column with no format change.
+- **Hash chain over `events`** (tamper evidence, ISO A.8.15). Worth doing, in
+  an ADR of its own, and only after the history migration below: that
+  migration rewrites `events.payload` once and would break a chain started
+  before it.
 
 ## Phases
 
@@ -244,3 +258,29 @@ here.
 2. `_keys` and `_sealed`, sealing on append, merge on read, fold.
 3. `foldbase erase`, reconciler, `SubjectErased`, retention.
 4. History migration, SDK and consumer updates, leak scanner.
+
+## Rollout gate
+
+**No consumer starts on this until phases 1–3 are tested green in foldbase.**
+Until then this ADR stays `proposed`, no issue or request is opened in a
+consumer repository (the baseworks services, webhooks-service), and the SDK
+helpers (`personal()` and its siblings) are not published. The feature is off
+by default: with no event type registered, nothing changes for a running
+service.
+
+The gate is green when all of these pass on SQLite, PostgreSQL and sqld:
+
+- Crypto unit tests: seal and open, wrong associated data, wrong algorithm,
+  boot refused without a root key.
+- Conformance checks: after an append neither `events.payload` nor the
+  database file holds the plaintext; a read merges it back; the class grants
+  hold for service and user tokens; after an erasure the log read, the read
+  table and `$foldbase.SubjectErased` are as specified, within the cache bound.
+- A concurrency test: an erasure racing appends for the same subject.
+- A crash-and-restart test.
+- A copy of the database taken before an erasure cannot be read without the
+  key.
+- A benchmark of the append overhead, with the number recorded here.
+
+After the gate: one pilot consumer first (customers-service, which carries the
+most personal fields). The others follow once the pilot is green.
