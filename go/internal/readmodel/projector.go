@@ -141,7 +141,7 @@ func resolveInc(payload map[string]any, column string, value any) (float64, erro
 	case int64:
 		return float64(n), nil
 	default:
-		return 0, &FoldError{fmt.Sprintf("inc %q: %#v is not a number", column, resolved)}
+		return 0, &FoldError{fmt.Sprintf("inc %q: the value (%T) is not a number", column, resolved)}
 	}
 }
 
@@ -187,23 +187,22 @@ func resolveKey(rule OpRule, e EventLike) (string, error) {
 	// JavaScript's own JSON.parse conflates them too. An id needing more
 	// fidelity than a double belongs in a string.
 	case float64:
-		render := strconv.FormatFloat(k, 'f', -1, 64)
 		if k != math.Trunc(k) {
 			return "", &FoldError{fmt.Sprintf(
-				"key %s: %s is not a whole number — an identity is a string or an integer", rule.Key, render)}
+				"key %s: the number is not a whole number — an identity is a string or an integer", rule.Key)}
 		}
 		if math.Abs(k) >= 1<<53 {
 			return "", &FoldError{fmt.Sprintf(
-				"key %s: %s is at or past the range where a JSON number is an exact integer — send the id as a string",
-				rule.Key, render)}
+				"key %s: the number is at or past the range where a JSON number is an exact integer — send the id as a string",
+				rule.Key)}
 		}
-		return render, nil
+		return strconv.FormatFloat(k, 'f', -1, 64), nil
 	case int:
 		return strconv.Itoa(k), nil
 	case int64:
 		return strconv.FormatInt(k, 10), nil
 	default:
-		return "", &FoldError{fmt.Sprintf("key %s: %#v is not a scalar identity", rule.Key, v)}
+		return "", &FoldError{fmt.Sprintf("key %s: the value (%T) is not a scalar identity", rule.Key, v)}
 	}
 }
 
@@ -285,7 +284,11 @@ func applyTo(db SQLDB, def *ProjectionDef, e EventLike) error {
 func ApplyEvent(db SQLDB, reg *Registry, e EventLike) error {
 	for _, def := range reg.DefsForEvent(e.Type) {
 		if err := applyTo(db, def, e); err != nil {
-			return err
+			// Say which projection, keeping a FoldError a FoldError.
+			if fe, ok := err.(*FoldError); ok {
+				return &FoldError{fmt.Sprintf("projection %s: %s", def.Name, fe.Msg)}
+			}
+			return fmt.Errorf("projection %s: %w", def.Name, err)
 		}
 	}
 	return nil
@@ -306,7 +309,7 @@ func RebuildProjection(db SQLDB, reg *Registry, name, tenant string, events []Ev
 		return 0, nil
 	}
 	if _, err := db.Exec(fmt.Sprintf(`DELETE FROM %s WHERE tenant = ?`, def.TableOf()), tenant); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("projection %s: %w", name, err)
 	}
 	skipped := 0
 	for _, e := range events {
@@ -320,7 +323,7 @@ func RebuildProjection(db SQLDB, reg *Registry, name, tenant string, events []Ev
 				log.Printf("[foldbase] rebuild %s: skipping %s on %s: %v", name, e.Type, e.StreamID, err)
 				continue
 			}
-			return skipped, err
+			return skipped, fmt.Errorf("projection %s: %w", name, err)
 		}
 	}
 	return skipped, nil

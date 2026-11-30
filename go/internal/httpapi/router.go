@@ -14,6 +14,7 @@ import (
 
 	"github.com/dotlabshq/foldbase/internal/auth"
 	"github.com/dotlabshq/foldbase/internal/bus"
+	"github.com/dotlabshq/foldbase/internal/dialect"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
 )
@@ -92,16 +93,44 @@ func (a *App) withAuth(h authedHandler) http.HandlerFunc {
 		}
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("[foldbase] panic: %v", rec)
-				body := map[string]any{"error": "internal_server_error"}
-				if os.Getenv("NODE_ENV") != "production" {
-					body["message"] = toStr(rec)
+				text := toStr(rec)
+				if err, ok := rec.(error); ok {
+					text = dialect.LogText(err)
 				}
-				writeJSON(w, 500, body)
+				log.Printf("[foldbase] panic: %s: %s", describe(r, res), text)
+				writeInternal(w, toStr(rec))
 			}
 		}()
 		h(w, r, res)
 	}
+}
+
+// fail answers 500 for an operation the database (or anything else) failed,
+// and logs which one. Payloads are never logged.
+func fail(w http.ResponseWriter, r *http.Request, res *auth.Resolved, op string, err error) {
+	log.Printf("[foldbase] %s failed: %s: %s", op, describe(r, res), dialect.LogText(err))
+	writeInternal(w, err.Error())
+}
+
+// describe names what a request was working on: route, tenant, and the stream
+// or projection from the path.
+func describe(r *http.Request, res *auth.Resolved) string {
+	s := fmt.Sprintf("route=%q tenant=%q", r.Pattern, res.Tenant)
+	if v := r.PathValue("streamId"); v != "" {
+		s += fmt.Sprintf(" stream=%q", v)
+	}
+	if v := r.PathValue("name"); v != "" {
+		s += fmt.Sprintf(" projection=%q", v)
+	}
+	return s
+}
+
+func writeInternal(w http.ResponseWriter, message string) {
+	body := map[string]any{"error": "internal_server_error"}
+	if os.Getenv("NODE_ENV") != "production" {
+		body["message"] = message
+	}
+	writeJSON(w, 500, body)
 }
 
 func toStr(v any) string {
@@ -127,7 +156,8 @@ func (a *App) health(w http.ResponseWriter, _ *http.Request) {
 func (a *App) streamVersion(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
 	v, err := a.store.StreamVersion(res.Tenant, r.PathValue("streamId"))
 	if err != nil {
-		panic(err)
+		fail(w, r, res, "stream version", err)
+		return
 	}
 	writeJSON(w, 200, map[string]any{"version": v})
 }
@@ -203,7 +233,8 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 			writeJSON(w, 409, map[string]any{"error": "concurrency_conflict", "actual": actual})
 			return
 		}
-		panic(err)
+		fail(w, r, res, "append", err)
+		return
 	}
 
 	// Fold AFTER the commit (log-first). A fold failure never fails the append.
@@ -211,7 +242,8 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 	for _, e := range result.Events {
 		if ferr := readmodel.ApplyEvent(a.db, a.reg, toEventLike(e)); ferr != nil {
 			projected = false
-			log.Printf("[foldbase] projection failed (rebuild will heal): %v", ferr)
+			log.Printf("[foldbase] projection failed (rebuild will heal): tenant=%q stream=%q event=%s: %s",
+				e.Tenant, e.StreamID, e.Type, dialect.LogText(ferr))
 			break
 		}
 	}
@@ -230,7 +262,8 @@ func (a *App) readStream(w http.ResponseWriter, r *http.Request, res *auth.Resol
 	}
 	evs, err := a.store.ReadStream(res.Tenant, r.PathValue("streamId"), from, readLimit(r.URL.Query().Get("limit")))
 	if err != nil {
-		panic(err)
+		fail(w, r, res, "read stream", err)
+		return
 	}
 	writeJSON(w, 200, evs)
 }
@@ -238,7 +271,8 @@ func (a *App) readStream(w http.ResponseWriter, r *http.Request, res *auth.Resol
 func (a *App) byCorrelation(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
 	evs, err := a.store.ReadByCorrelation(res.Tenant, r.PathValue("correlationId"), readLimit(r.URL.Query().Get("limit")))
 	if err != nil {
-		panic(err)
+		fail(w, r, res, "read by correlation", err)
+		return
 	}
 	writeJSON(w, 200, evs)
 }
@@ -358,7 +392,8 @@ func (a *App) readAll(w http.ResponseWriter, r *http.Request, res *auth.Resolved
 	}
 	evs, err := a.store.ReadAll(res.Tenant, from, r.URL.Query().Get("type"), readLimit(r.URL.Query().Get("limit")))
 	if err != nil {
-		panic(err)
+		fail(w, r, res, "read all", err)
+		return
 	}
 	writeJSON(w, 200, evs)
 }
@@ -372,7 +407,7 @@ func (a *App) query(w http.ResponseWriter, r *http.Request, res *auth.Resolved) 
 	ctx := readmodel.AuthCtx{Tenant: res.Tenant, UID: res.Ctx.UID, Role: res.Ctx.Role, Email: res.Ctx.Email}
 	result, err := readmodel.ExecQuery(a.db, a.reg, r.PathValue("name"), body, ctx)
 	if err != nil {
-		mapReadModelErr(w, err)
+		mapReadModelErr(w, r, res, "query", err)
 		return
 	}
 	writeJSON(w, 200, result)
@@ -389,16 +424,18 @@ func (a *App) putProjection(w http.ResponseWriter, r *http.Request, res *auth.Re
 		return
 	}
 	if err := a.reg.SaveProjection(&def); err != nil {
-		mapReadModelErr(w, err)
+		mapReadModelErr(w, r, res, "save projection "+strconv.Quote(def.Name), err)
 		return
 	}
 	events, err := a.store.ReadAll(res.Tenant, 0, "", 0)
 	if err != nil {
-		panic(err)
+		fail(w, r, res, "rebuild of "+strconv.Quote(def.Name)+": read log", err)
+		return
 	}
 	skipped, err := readmodel.RebuildProjection(a.db, a.reg, def.Name, res.Tenant, toEventLikes(events))
 	if err != nil {
-		panic(err)
+		fail(w, r, res, "rebuild of "+strconv.Quote(def.Name), err)
+		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "name": def.Name, "rebuiltFrom": len(events), "skipped": skipped})
 }
@@ -414,19 +451,20 @@ func (a *App) putPolicy(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 		return
 	}
 	if err := a.reg.SavePolicy(&def); err != nil {
-		mapReadModelErr(w, err)
+		mapReadModelErr(w, r, res, "save policy "+strconv.Quote(def.Name), err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "name": def.Name, "role": def.Role})
 }
 
-func (a *App) adminReload(w http.ResponseWriter, _ *http.Request, res *auth.Resolved) {
+func (a *App) adminReload(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
 	if !res.CanControl {
 		writeErr(w, 403, "control plane requires a service token")
 		return
 	}
 	if err := a.reg.Reload(); err != nil {
-		panic(err)
+		fail(w, r, res, "reload definitions", err)
+		return
 	}
 	names := []string{}
 	for _, d := range a.reg.ListProjections() {
@@ -446,7 +484,8 @@ func (a *App) adminRebuild(w http.ResponseWriter, r *http.Request, res *auth.Res
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	events, err := a.store.ReadAll(res.Tenant, 0, "", 0)
 	if err != nil {
-		panic(err)
+		fail(w, r, res, "rebuild: read log", err)
+		return
 	}
 	els := toEventLikes(events)
 	skipped := 0
@@ -457,20 +496,22 @@ func (a *App) adminRebuild(w http.ResponseWriter, r *http.Request, res *auth.Res
 		}
 		n, err := readmodel.RebuildProjection(a.db, a.reg, body.Name, res.Tenant, els)
 		if err != nil {
-			panic(err)
+			fail(w, r, res, "rebuild of "+strconv.Quote(body.Name), err)
+			return
 		}
 		skipped = n
 	} else {
 		n, err := readmodel.RebuildTenant(a.db, a.reg, res.Tenant, els)
 		if err != nil {
-			panic(err)
+			fail(w, r, res, "rebuild of every projection", err)
+			return
 		}
 		skipped = n
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "rebuiltFrom": len(events), "skipped": skipped})
 }
 
-func mapReadModelErr(w http.ResponseWriter, err error) {
+func mapReadModelErr(w http.ResponseWriter, r *http.Request, res *auth.Resolved, op string, err error) {
 	switch e := err.(type) {
 	case *readmodel.NotFoundError:
 		writeJSON(w, 404, map[string]any{"error": "not_found", "message": e.Msg})
@@ -479,7 +520,7 @@ func mapReadModelErr(w http.ResponseWriter, err error) {
 	case *readmodel.ValidationError:
 		writeJSON(w, 400, map[string]any{"error": "invalid_query", "message": e.Msg})
 	default:
-		panic(err)
+		fail(w, r, res, op, err)
 	}
 }
 

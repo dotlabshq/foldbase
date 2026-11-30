@@ -143,10 +143,35 @@ type AppendResult struct {
 // backstop under a race (surfaced as a unique violation → the caller maps 409).
 // streamType fixes the stream's kind on first append; a later conflicting
 // non-empty value is a StreamTypeError.
+//
+// A locked database is retried with the whole transaction, version check
+// included: the refused attempt wrote nothing, and if another writer moved the
+// stream in the meantime the retry says so with a ConcurrencyError.
 func (s *Store) Append(tenant, streamID, streamType string, expectedVersion int64, events []NewEvent) (*AppendResult, error) {
 	if len(events) == 0 {
 		return &AppendResult{Events: []StoredEvent{}, Version: expectedVersion}, nil
 	}
+	var res *AppendResult
+	var refused error // our own verdict, never a reason to retry
+	err := dialect.RetryBusy("append", func() (err error) {
+		res, err = s.appendOnce(tenant, streamID, streamType, expectedVersion, events)
+		switch err.(type) {
+		case *ConcurrencyError, *StreamTypeError:
+			refused, err = err, nil
+		}
+		return err
+	})
+	if refused != nil {
+		return nil, refused
+	}
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// appendOnce is one attempt at Append, in one transaction.
+func (s *Store) appendOnce(tenant, streamID, streamType string, expectedVersion int64, events []NewEvent) (*AppendResult, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err

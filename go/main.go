@@ -44,12 +44,12 @@ func main() {
 		if strings.TrimSpace(stmt) == "" {
 			continue
 		}
-		if _, err := conn.DB.Exec(stmt); err != nil {
+		if _, err := conn.Exec(stmt); err != nil {
 			log.Fatalf("[foldbase] schema: %v", err)
 		}
 	}
 	// Best-effort in-place upgrade for pre-stream_type databases.
-	_, _ = conn.DB.Exec(store.MigrateSQL)
+	_, _ = conn.Exec(store.MigrateSQL)
 
 	st := store.New(conn)
 	reg := readmodel.NewRegistry(conn, conn.D)
@@ -148,7 +148,7 @@ func openDB() (*dialect.Conn, string, error) {
 		if dir := filepath.Dir(path); dir != "" {
 			_ = os.MkdirAll(dir, 0o755)
 		}
-		db, err := sql.Open("sqlite", path)
+		db, err := sql.Open("sqlite", dialect.SQLiteDSN(path))
 		if err != nil {
 			return nil, "", err
 		}
