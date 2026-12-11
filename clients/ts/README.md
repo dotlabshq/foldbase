@@ -20,7 +20,7 @@ import { FoldBase } from '@baseworks/foldbase'
 
 const fb = new FoldBase({
   baseUrl: process.env.FOLDBASE_URL!,   // e.g. http://localhost:8080
-  token: process.env.FOLDBASE_TOKEN,    // service or user JWT (omit in `none`-mode dev)
+  token: process.env.FOLDBASE_TOKEN,    // service or user JWT, or a function (below); omit in `none`-mode dev
   tenant: 'acme',                       // X-Tenant-ID (service tokens / none mode)
 })
 
@@ -36,6 +36,21 @@ const { rows } = await fb.query('notes', { where: { owner: { eq: 'u1' } } })
 ## Client API
 
 Constructed with `ClientOptions`: `{ baseUrl, token?, tenant?, auth?, fetch? }`.
+
+`token` is a string or a function `() => string | Promise<string>` (`TokenSource`).
+A function is called before every request and every `subscribe` reconnect, so a
+short-lived token from auth-service can be renewed; cache inside it:
+
+```ts
+const fb = new FoldBase({
+  baseUrl: process.env.FOLDBASE_URL!,
+  token: () => foldbaseToken(), // yours: asks auth for an `aud: foldbase` token, cached until near expiry
+  tenant: 'acme',
+})
+```
+
+An open `subscribe` stream is checked once, when it opens; it is not cut when
+its token expires, and each reconnect asks the function again.
 `withAuth(auth)` and `withTenant(tenant)` return re-scoped copies (immutable);
 `fetch` is injectable for tests.
 

@@ -1,4 +1,4 @@
-export { FoldBase, TypedClient, type ClientOptions, type EmitOpts } from './client.js'
+export { FoldBase, TypedClient, type ClientOptions, type EmitOpts, type TokenSource } from './client.js'
 // Typed authoring layer (Approach B — event schemas drive columns; proxy paths).
 export {
   defineEvents,

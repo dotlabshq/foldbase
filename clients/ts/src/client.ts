@@ -18,11 +18,22 @@ function qs(o: Record<string, string | number | undefined>): string {
   return parts.length ? `?${parts.join('&')}` : ''
 }
 
+/**
+ * Where the bearer token comes from: a fixed string, or a function called
+ * before every request (and before every subscribe reconnect) so a short-lived
+ * token from auth-service can be renewed (ADR 0013). The function owns
+ * caching; the client does not cache its result.
+ */
+export type TokenSource = string | (() => string | Promise<string>)
+
 export interface ClientOptions {
   /** Base URL of the foldbase instance (e.g. EVENTS_SERVICE_URL). */
   baseUrl: string
-  /** Bearer token (service or user). Omit in `none`-mode dev. */
-  token?: string
+  /**
+   * Bearer token (service or user): a string, or a function returning one
+   * (sync or async) that is called per request. Omit in `none`-mode dev.
+   */
+  token?: TokenSource
   /** X-Tenant-ID — used by service tokens (tenant selector) and `none` mode. */
   tenant?: string
   /** Forwarded end-user identity for a trusted service caller (X-Auth-*). */
@@ -59,10 +70,12 @@ export class FoldBase {
     return new FoldBase({ ...this.opts, tenant })
   }
 
-  private headers(json: boolean): Record<string, string> {
+  private async headers(json: boolean): Promise<Record<string, string>> {
     const h: Record<string, string> = {}
     if (json) h['Content-Type'] = 'application/json'
-    if (this.opts.token) h['Authorization'] = `Bearer ${this.opts.token}`
+    const t = this.opts.token
+    const token = typeof t === 'function' ? await t() : t
+    if (token) h['Authorization'] = `Bearer ${token}`
     if (this.opts.tenant) h['X-Tenant-ID'] = this.opts.tenant
     if (this.opts.auth?.uid) h['X-Auth-UID'] = this.opts.auth.uid
     if (this.opts.auth?.role) h['X-Auth-Role'] = this.opts.auth.role
@@ -73,7 +86,7 @@ export class FoldBase {
   private async call<T>(method: string, path: string, body?: unknown): Promise<T> {
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
-      headers: this.headers(body !== undefined),
+      headers: await this.headers(body !== undefined),
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     })
     const text = await res.text()
@@ -154,6 +167,10 @@ export class FoldBase {
    * `close()` to stop. Requires a service token (the raw log bypasses row
    * policies; the app relays to its own users).
    *
+   * The token is checked when the connection opens; a token that expires later
+   * does not cut an open stream. Each reconnect asks a token function for a
+   * fresh token.
+   *
    *   const sub = fb.subscribe({ type: 'task' }, (e) => render(e))
    *   // …later
    *   sub.close()
@@ -171,7 +188,7 @@ export class FoldBase {
       while (!closed) {
         ctrl = new AbortController()
         try {
-          const headers = this.headers(false)
+          const headers = await this.headers(false)
           if (lastId !== undefined) headers['Last-Event-ID'] = String(lastId)
           const q = qs({ type: opts.type, fromGlobalSeq: lastId === undefined ? opts.fromGlobalSeq : undefined })
           const res = await this.fetchImpl(`${this.baseUrl}/v1/subscribe${q}`, { headers, signal: ctrl.signal })

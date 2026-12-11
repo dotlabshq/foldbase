@@ -1,6 +1,6 @@
 {
   "name": "@baseworks/foldbase",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "TypeScript client for foldbase — append, query, and typed projection authoring over HTTP. Zod only; no drizzle, no libsql.",
   "type": "module",
   "publishConfig": {

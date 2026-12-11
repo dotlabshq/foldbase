@@ -1,5 +1,21 @@
 # Changelog — @baseworks/foldbase
 
+## 0.3.0
+
+- **Token source.** `token` accepts a function `() => string | Promise<string>`
+  as well as a string. The function is called before every request and before
+  every `subscribe` (re)connect, so a service can hand the client a short
+  token from auth-service and renew it (baseworks ADR 0013). The client does
+  not cache the result: cache in the function. A string keeps working as
+  before; an empty result sends no `Authorization` header; a function that
+  throws fails that call (for `subscribe`, it goes to `onError` and the
+  client retries after its backoff). New exported type `TokenSource`.
+- `subscribe`: the server checks the token when the stream opens, so an open
+  stream outlives its token; each reconnect takes a fresh one.
+
+Works with any server. ES256 tokens from auth-service need the server image
+`ghcr.io/dotlabshq/foldbase:0.6.0` or later with `FOLDBASE_JWKS_URI` set.
+
 ## 0.2.0
 
 Brings the client up to the fold rules the server gained after 0.1.1. Every
