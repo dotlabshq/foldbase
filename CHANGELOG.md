@@ -3,6 +3,26 @@
 The TypeScript client has its own changelog: [clients/ts/CHANGELOG.md](./clients/ts/CHANGELOG.md).
 This file starts at 0.6.0; earlier releases are described in their commits.
 
+## 0.6.1
+
+A security patch. No behavior change; every 0.6.0 configuration boots as before.
+
+- **golang.org/x/text 0.29.0 → 0.41.0** (GO-2026-6629: a panic in
+  `secure/precis`; GO-2026-5970: an infinite loop in `unicode/norm`;
+  CVE-2026-56851, CVE-2026-56852). foldbase reaches the vulnerable code only
+  through pgx's Postgres SCRAM sign-in, which normalizes the password from
+  `DB_URL`: no request, payload or token reaches it, and a deployment on SQLite,
+  sqld or `flect://` never runs it. Scanners still flag the image, so upgrade.
+- Built with Go 1.26.12 (`toolchain` in `go.mod`, which also fixes three
+  `net/http` advisories in 1.26.11) on base images pinned by digest.
+- golang.org/x/sync 0.22.0.
+
+## 0.5.3
+
+The same dependency fix on the 0.5 line, for deployments that pin 0.5.x and
+have not moved to 0.6: x/text 0.41.0, x/sync 0.22.0, Go 1.26.12, pinned
+base images. Nothing else from 0.6 is in it.
+
 ## 0.6.0
 
 foldbase accepts auth-service's tokens through JWKS, beside the HS256 realm
