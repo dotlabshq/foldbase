@@ -479,6 +479,23 @@ async function main() {
       }
       c.ok(`fail-closed: ${name} refuses boot`, up === false, 'server booted')
     }
+    // Deprecated but kept in 0.6.x: a bare JWT_SECRET still boots service-jwt and
+    // verifies HS256 tokens, with a boot warning that never shows the value.
+    {
+      let s
+      try {
+        s = await bootServer({ cmd, dir, env: { FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_SECRET: '', JWT_SECRET: SECRET } })
+        const r = await client(s.base)('GET', '/v1/events', { headers: { Authorization: `Bearer ${svc()}`, 'X-Tenant-ID': 'acme' } })
+        c.status('deprecated: bare JWT_SECRET still verifies HS256', r, 200)
+        const log = s.log()
+        c.ok('deprecated: boot warns to rename JWT_SECRET', /deprecated/i.test(log) && log.includes('FOLDBASE_JWT_SECRET'), log)
+        c.ok('deprecated: boot log never shows the secret', !log.includes(SECRET), 'secret value in the log')
+      } catch (err) {
+        c.ok('deprecated: bare JWT_SECRET boots', false, String(err.message))
+      } finally {
+        await s?.stop()
+      }
+    }
     all.push(...c.results)
   }
   await ctx.jwks.close()

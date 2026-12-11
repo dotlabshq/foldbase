@@ -28,9 +28,31 @@ func env(key string) string {
 	return os.Getenv("FOLDBASE_" + key)
 }
 
-// secret is the HS256 realm secret. Only FOLDBASE_JWT_SECRET: the fallback to a
-// bare JWT_SECRET was removed in 0.6.0 (ADR 0013, step 2).
-func secret() string { return env("JWT_SECRET") }
+// secret is the HS256 realm secret: FOLDBASE_JWT_SECRET, else the bare
+// JWT_SECRET. The bare fallback is deprecated (ADR 0013, step 2) and goes in
+// the next breaking release; DeprecationWarning reports it at boot.
+func secret() string {
+	if s := env("JWT_SECRET"); s != "" {
+		return s
+	}
+	return os.Getenv("JWT_SECRET")
+}
+
+// secretFromBareJWTSecret reports whether the secret in use came from the
+// deprecated bare JWT_SECRET.
+func secretFromBareJWTSecret() bool {
+	return env("JWT_SECRET") == "" && os.Getenv("JWT_SECRET") != ""
+}
+
+// DeprecationWarning returns a boot warning when the HS256 secret comes from
+// the bare JWT_SECRET, else "". It never contains the value.
+func DeprecationWarning() string {
+	if !secretFromBareJWTSecret() {
+		return ""
+	}
+	return "WARNING: the HS256 secret is read from the bare JWT_SECRET, which is deprecated. " +
+		"Rename it to FOLDBASE_JWT_SECRET; the bare JWT_SECRET is removed in the next breaking release."
+}
 
 // JWKS settings (ADR 0013). Read per call, like the rest of the configuration.
 func jwksURI() string   { return env("JWKS_URI") }
@@ -85,7 +107,11 @@ func CurrentMode() Mode {
 func TokenKinds() string {
 	var kinds []string
 	if secret() != "" && !requireJWKS() {
-		kinds = append(kinds, "HS256 with FOLDBASE_JWT_SECRET")
+		if secretFromBareJWTSecret() {
+			kinds = append(kinds, "HS256 with JWT_SECRET (deprecated)")
+		} else {
+			kinds = append(kinds, "HS256 with FOLDBASE_JWT_SECRET")
+		}
 	}
 	if u := jwksURI(); u != "" {
 		kinds = append(kinds, "ES256 via JWKS "+u+" (iss "+jwtIssuer()+", aud "+jwtAudience()+")")

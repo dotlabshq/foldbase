@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -459,20 +460,52 @@ func TestAssertConfigJWKS(t *testing.T) {
 	}
 }
 
-// The bare JWT_SECRET fallback is gone (0.6.0): it neither satisfies the boot
-// check nor verifies a token.
-func TestBareJWTSecretIgnored(t *testing.T) {
+// The bare JWT_SECRET fallback stays in 0.6.x, deprecated: it satisfies the
+// boot check, verifies tokens, infers service-jwt as before, and is warned
+// about at boot without its value.
+func TestBareJWTSecretFallbackDeprecated(t *testing.T) {
 	t.Setenv("FOLDBASE_AUTH", "service-jwt")
 	t.Setenv("FOLDBASE_JWT_SECRET", "")
 	t.Setenv("FOLDBASE_JWKS_URI", "")
 	t.Setenv("FOLDBASE_REQUIRE_JWKS", "")
 	t.Setenv("JWT_SECRET", secretVal)
-	if err := AssertConfig(); err == nil {
-		t.Fatal("bare JWT_SECRET must not satisfy service-jwt")
+	if err := AssertConfig(); err != nil {
+		t.Fatalf("bare JWT_SECRET must still satisfy service-jwt: %v", err)
 	}
-	mustReject(t, sign(t, map[string]any{"sub": "app", "type": "service"}), "token signed with the bare JWT_SECRET")
+	mustAccept(t, sign(t, map[string]any{"sub": "app", "type": "service"}), "token signed with the bare JWT_SECRET")
+	w := DeprecationWarning()
+	if w == "" || !strings.Contains(w, "FOLDBASE_JWT_SECRET") || !strings.Contains(w, "deprecated") {
+		t.Fatalf("expected a deprecation warning naming FOLDBASE_JWT_SECRET, got %q", w)
+	}
+	if strings.Contains(w, secretVal) || strings.Contains(TokenKinds(), secretVal) {
+		t.Fatal("the warning and the boot log must never contain the secret")
+	}
+	if !strings.Contains(TokenKinds(), "JWT_SECRET (deprecated)") {
+		t.Fatalf("boot log should name the deprecated source, got %q", TokenKinds())
+	}
 	t.Setenv("FOLDBASE_AUTH", "")
-	if CurrentMode() != ModeNone {
-		t.Fatalf("bare JWT_SECRET must not infer a secured mode, got %s", CurrentMode())
+	if CurrentMode() != ModeServiceJWT {
+		t.Fatalf("bare JWT_SECRET infers service-jwt as before, got %s", CurrentMode())
+	}
+	// REQUIRE_JWKS refuses HS256 whatever variable the secret came from.
+	srv := newJWKSServer(t)
+	jwksEnv(t, srv, false)
+	t.Setenv("JWT_SECRET", secretVal)
+	t.Setenv("FOLDBASE_REQUIRE_JWKS", "1")
+	mustReject(t, sign(t, map[string]any{"sub": "app", "type": "service"}), "bare JWT_SECRET token with REQUIRE_JWKS=1")
+}
+
+// FOLDBASE_JWT_SECRET wins when both are set, and then there is no warning.
+func TestFoldbaseJWTSecretWinsOverBare(t *testing.T) {
+	t.Setenv("FOLDBASE_AUTH", "service-jwt")
+	t.Setenv("FOLDBASE_JWT_SECRET", secretVal)
+	t.Setenv("FOLDBASE_JWKS_URI", "")
+	t.Setenv("FOLDBASE_REQUIRE_JWKS", "")
+	t.Setenv("JWT_SECRET", "the-bare-one-different-32-chars-min!")
+	mustAccept(t, sign(t, map[string]any{"sub": "app", "type": "service"}), "token signed with FOLDBASE_JWT_SECRET")
+	bare := signHS256With([]byte("the-bare-one-different-32-chars-min!"), `{"alg":"HS256","typ":"JWT"}`, serviceClaims(nil))
+	mustReject(t, bare, "token signed with the bare JWT_SECRET when FOLDBASE_JWT_SECRET is set")
+	if w := DeprecationWarning(); w != "" {
+		t.Fatalf("no warning when FOLDBASE_JWT_SECRET is set, got %q", w)
 	}
 }

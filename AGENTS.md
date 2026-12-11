@@ -9,7 +9,7 @@ quickstart) · [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) (layout) ·
 
 The append-only event log + its folded read models + one generic, policy-gated
 query endpoint. **Contract-first**: [openapi.yaml](./openapi.yaml) is the
-source of truth; the [conformance suite](./conformance/run.mjs) (105 HTTP
+source of truth; the [conformance suite](./conformance/run.mjs) (108 HTTP
 checks) locks behavior against the shipped implementation:
 
 - **Go** (`go/`) — the sole backend and released binary. `database/sql`, no ORM
@@ -51,7 +51,8 @@ image, packages, and env vars are all `foldbase`.
   configuration per `alg` (`HS256` → secret only, `ES256` → JWKS only, anything
   else refused); never let a token's header route HMAC onto a public key. JWKS
   code: `go/internal/jwks` (stdlib only, no JOSE dependency). A bare
-  `JWT_SECRET` is not read (removed in 0.6.0).
+  `JWT_SECRET` is still read when `FOLDBASE_JWT_SECRET` is unset, deprecated
+  with a boot warning; it goes in the next breaking release, not in a minor.
 - **SSE** (`/v1/subscribe`): the token is checked when the stream opens; an
   expiring token does not cut an open stream. Clients renew on reconnect.
 - **Envelope** (ADR-008): `stream_type` is fixed by the stream's first append;
@@ -73,7 +74,7 @@ schemas — prefer it over hand-written wire defs.
 
 ```bash
 just build-go && just test-go     # binary + Go unit tests
-just conformance                  # Go must green all 105 checks
+just conformance                  # Go must green all 108 checks
 just test-all                     # + TS & Python client smokes
 just dev-web                      # taskboard UI on :4000 (own sibling, file db)
 just release-docker <tag>         # ghcr.io/dotlabshq/foldbase:<tag> (Go image)

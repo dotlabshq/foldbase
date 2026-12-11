@@ -69,6 +69,9 @@ func main() {
 	}
 	log.Printf("[foldbase] Listening on port %s", port)
 	log.Printf("[foldbase] Auth mode: %s (tokens: %s)", auth.CurrentMode(), auth.TokenKinds())
+	if w := auth.DeprecationWarning(); w != "" {
+		log.Printf("[foldbase] %s", w)
+	}
 	log.Printf("[foldbase] Database: %s (%s)", label, conn.D)
 	log.Printf("[foldbase] Projections: %s", strings.Join(names, ", "))
 

@@ -307,8 +307,10 @@ every 2 s).
 opens. A token that expires later does not cut an open stream; a reconnect needs
 a valid token (the TS client asks its token function again on every reconnect).
 
-**Removed in 0.6.0:** the fallback to a bare `JWT_SECRET`. Only
-`FOLDBASE_JWT_SECRET` is read.
+**Deprecated:** the fallback to a bare `JWT_SECRET`. It is still read when
+`FOLDBASE_JWT_SECRET` is unset (`FOLDBASE_JWT_SECRET` wins when both are set),
+and the server warns at boot. Rename it to `FOLDBASE_JWT_SECRET`; the bare
+`JWT_SECRET` is removed in the next breaking release.
 
 ## The env contract
 
@@ -318,7 +320,7 @@ a valid token (the TS client asks its token function again on every reconnect).
 | `DB_URL` | `postgres://…` \| `libsql://…` / `http://sqld:8080` \| `flect://<binding>` \| `:memory:` \| `file:<path>` (default `:memory:`) |
 | `FLECT_BROKER_URL`, `FLECT_TOKEN` | set by Flect in the container; a `flect://` DB_URL resolves its binding with them (ADR-013) |
 | `FOLDBASE_AUTH` | `none` \| `service-jwt` \| `user-jwt` |
-| `FOLDBASE_JWT_SECRET` | HS256 realm secret (secured modes). A bare `JWT_SECRET` is no longer read (0.6.0) |
+| `FOLDBASE_JWT_SECRET` | HS256 realm secret (secured modes). A bare `JWT_SECRET` is still read as a fallback, deprecated (boot warning) |
 | `FOLDBASE_JWKS_URI` | auth-service's JWKS URL (`…/.well-known/jwks.json`); ES256 tokens verify through it |
 | `FOLDBASE_JWT_ISSUER` | expected `iss` of JWKS tokens; required when `FOLDBASE_JWKS_URI` is set |
 | `FOLDBASE_JWT_AUDIENCE` | expected `aud` of JWKS tokens (default `foldbase`) |

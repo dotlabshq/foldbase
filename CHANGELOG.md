@@ -8,9 +8,12 @@ This file starts at 0.6.0; earlier releases are described in their commits.
 foldbase accepts auth-service's tokens through JWKS, beside the HS256 realm
 secret (baseworks ADR 0013, steps 1 and 2).
 
-**Breaking:** the fallback to a bare `JWT_SECRET` is removed. Only
-`FOLDBASE_JWT_SECRET` is read; a deployment that set only `JWT_SECRET` now
-refuses to boot in a secured mode (and no longer infers `service-jwt`).
+Nothing breaks: every 0.5.x configuration boots and verifies as before.
+
+**Deprecated:** the fallback to a bare `JWT_SECRET`. It still works when
+`FOLDBASE_JWT_SECRET` is unset (which wins when both are set), and the server
+now logs a warning at boot asking to rename it. It is removed in the next
+breaking release.
 
 - **ES256 through JWKS.** New settings: `FOLDBASE_JWKS_URI` (auth's
   `/.well-known/jwks.json`), `FOLDBASE_JWT_ISSUER` (expected `iss`, required
@@ -36,5 +39,5 @@ refuses to boot in a secured mode (and no longer infers `service-jwt`).
 - **SSE:** `GET /v1/subscribe` checks the token when the stream opens; a token
   that expires later does not cut an open stream. Documented in `openapi.yaml`.
 - The boot log names the token kinds in use.
-- Conformance: 18 new checks (two JWKS suites and two fail-closed boots), 105 in
-  all.
+- Conformance: 21 new checks (two JWKS suites, two fail-closed boots, and the
+  deprecated `JWT_SECRET` fallback), 108 in all.

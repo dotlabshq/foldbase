@@ -24,7 +24,7 @@ polyglot.
 |---|---|
 | `openapi.yaml` | The v1 contract. Every impl + client targets it. |
 | `docs/adr/` | Decisions 001–013 (contract-first, auth, planes, tenant scoping, no-bypass, Go/no-ORM, clients, stream_type, realtime, postgres, TS retirement, libsql, Flect binding). |
-| `conformance/` | `run.mjs` (105 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
+| `conformance/` | `run.mjs` (108 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
 | `go/` | The sole backend (ADR-011) — one static, CGO-free binary, `database/sql`, no ORM (ADR-006). Internals below. |
 | `go/internal/{store,readmodel}` | Event-log repo + the mode-A rules/query engine. |
 | `go/internal/dialect` | The thin storage adapter — SQLite / libsql / PostgreSQL: placeholder rewrite, type map, DDL, introspection (ADR-010/012). |
@@ -41,7 +41,7 @@ polyglot.
 | `PORT` | listen port (default 3001) |
 | `DB_URL` | `postgres://…` (pgx) · `libsql://…` / `http(s)://` / `ws(s)://` (Turso/sqld) · `flect://<binding>` (a Flect database binding, ADR-013) · `:memory:` / `file:…` (embedded SQLite) |
 | `FOLDBASE_AUTH` | `none` \| `service-jwt` \| `user-jwt` (ADR-002) |
-| `FOLDBASE_JWT_SECRET` | HS256 realm secret (a secured mode needs it or `FOLDBASE_JWKS_URI`) |
+| `FOLDBASE_JWT_SECRET` | HS256 realm secret (a secured mode needs it or `FOLDBASE_JWKS_URI`); a bare `JWT_SECRET` is a deprecated fallback |
 | `FOLDBASE_JWKS_URI` / `FOLDBASE_JWT_ISSUER` / `FOLDBASE_JWT_AUDIENCE` | ES256 tokens from auth-service through its JWKS (`iss` required, `aud` default `foldbase`) |
 | `FOLDBASE_REQUIRE_JWKS` | `1` refuses HS256 |
 | `FOLDBASE_ADMIN_TOKEN` | optional control-plane gate in `none` mode (ADR-003) |
@@ -60,17 +60,17 @@ polyglot.
 
 ```bash
 just gate               # unit + conformance + realtime — the Spek oracle
-just conformance        # the 105 contract checks (embedded SQLite)
+just conformance        # the 108 contract checks (embedded SQLite)
 just conformance-pg     # the same checks against a real PostgreSQL
 just conformance-libsql # the same checks against a real Turso/sqld
 just test-all        # conformance + realtime + TS & Python client + subscribe smokes
 just dev-web         # taskboard demo UI → http://localhost:4000
 ```
 
-Current status: the Go backend greens **all 105 conformance checks** on embedded
-SQLite and real PostgreSQL (0.6.0, which added the 18 JWKS checks), and greened
-all 87 earlier checks on real Turso/sqld (not re-run for 0.6.0; the new checks
-are about tokens, not storage), plus the 13 realtime checks; both client SDKs
+Current status: the Go backend greens **all 108 conformance checks** on embedded
+SQLite (0.6.0 added 21 checks about tokens), greened the first 105 of them on
+real PostgreSQL, and greened the 87 earlier checks on real Turso/sqld (not
+re-run for 0.6.0; the new checks are about tokens, not storage), plus the 13 realtime checks; both client SDKs
 pass their query + subscribe smokes.
 
 ## Data model recap
