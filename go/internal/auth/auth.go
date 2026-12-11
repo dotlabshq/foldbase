@@ -6,9 +6,13 @@ package auth
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/dotlabshq/foldbase/internal/jwks"
 	"github.com/dotlabshq/foldbase/internal/jwt"
 )
 
@@ -24,11 +28,40 @@ func env(key string) string {
 	return os.Getenv("FOLDBASE_" + key)
 }
 
-func secret() string {
-	if s := env("JWT_SECRET"); s != "" {
-		return s
+// secret is the HS256 realm secret. Only FOLDBASE_JWT_SECRET: the fallback to a
+// bare JWT_SECRET was removed in 0.6.0 (ADR 0013, step 2).
+func secret() string { return env("JWT_SECRET") }
+
+// JWKS settings (ADR 0013). Read per call, like the rest of the configuration.
+func jwksURI() string   { return env("JWKS_URI") }
+func jwtIssuer() string { return env("JWT_ISSUER") }
+func requireJWKS() bool { return env("REQUIRE_JWKS") == "1" }
+func jwtAudience() string {
+	if a := env("JWT_AUDIENCE"); a != "" {
+		return a
 	}
-	return os.Getenv("JWT_SECRET")
+	return "foldbase"
+}
+
+// clockSkew is the leeway for exp/nbf on JWKS tokens (short-lived, signed on
+// another host).
+const clockSkew = 30 * time.Second
+
+var (
+	setsMu sync.Mutex
+	sets   = map[string]*jwks.Set{}
+)
+
+// keySet returns the process-wide cache for uri (one per URI).
+func keySet(uri string) *jwks.Set {
+	setsMu.Lock()
+	defer setsMu.Unlock()
+	s, ok := sets[uri]
+	if !ok {
+		s = jwks.New(uri)
+		sets[uri] = s
+	}
+	return s
 }
 
 // CurrentMode resolves the declared mode, falling back to legacy inference for
@@ -42,18 +75,49 @@ func CurrentMode() Mode {
 	case "user-jwt":
 		return ModeUserJWT
 	}
-	if secret() != "" {
+	if secret() != "" || jwksURI() != "" {
 		return ModeServiceJWT
 	}
 	return ModeNone
 }
 
+// TokenKinds describes which token kinds are verified, for the boot log.
+func TokenKinds() string {
+	var kinds []string
+	if secret() != "" && !requireJWKS() {
+		kinds = append(kinds, "HS256 with FOLDBASE_JWT_SECRET")
+	}
+	if u := jwksURI(); u != "" {
+		kinds = append(kinds, "ES256 via JWKS "+u+" (iss "+jwtIssuer()+", aud "+jwtAudience()+")")
+	}
+	if len(kinds) == 0 {
+		return "none"
+	}
+	return strings.Join(kinds, "; ")
+}
+
 // AssertConfig fails closed on misconfiguration (ADR-002).
 func AssertConfig() error {
 	m := env("AUTH")
-	if (m == "service-jwt" || m == "user-jwt") && secret() == "" {
-		return errors.New("FOLDBASE_AUTH=" + m + " requires FOLDBASE_JWT_SECRET")
+	if requireJWKS() && jwksURI() == "" {
+		return errors.New("FOLDBASE_REQUIRE_JWKS=1 requires FOLDBASE_JWKS_URI")
 	}
+	if v := env("REQUIRE_JWKS"); v != "" && v != "0" && v != "1" {
+		return errors.New(`FOLDBASE_REQUIRE_JWKS must be "0" or "1"`)
+	}
+	if u := jwksURI(); u != "" {
+		pu, err := url.Parse(u)
+		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
+			return errors.New("FOLDBASE_JWKS_URI must be an http(s) URL")
+		}
+		if jwtIssuer() == "" {
+			return errors.New("FOLDBASE_JWKS_URI requires FOLDBASE_JWT_ISSUER (the expected iss)")
+		}
+	}
+	if (m == "service-jwt" || m == "user-jwt") && secret() == "" && jwksURI() == "" {
+		return errors.New("FOLDBASE_AUTH=" + m + " requires FOLDBASE_JWT_SECRET or FOLDBASE_JWKS_URI")
+	}
+
 	if os.Getenv("NODE_ENV") == "production" && m == "" {
 		return errors.New(`production requires an explicit FOLDBASE_AUTH (set "none" to run open)`)
 	}
@@ -124,15 +188,14 @@ func Resolve(r *http.Request) (*Resolved, *Error) {
 		return &Resolved{Tenant: tenant, Ctx: headerCtx(r), CanWrite: true, CanControl: adminOK(r)}, nil
 	}
 
-	s := secret()
-	if s == "" {
-		return nil, &Error{401, "server misconfigured: auth enabled without secret"}
+	if secret() == "" && jwksURI() == "" {
+		return nil, &Error{401, "server misconfigured: auth enabled without secret or JWKS"}
 	}
 	token := bearer(r)
 	if token == "" {
 		return nil, &Error{401, "missing bearer token"}
 	}
-	claims, ok := jwt.Verify(token, s)
+	claims, ok := verify(r, token)
 	if !ok {
 		return nil, &Error{401, "invalid or expired token"}
 	}
@@ -174,4 +237,51 @@ func Resolve(r *http.Request) (*Resolved, *Error) {
 		Tenant: tenant, Ctx: headerCtx(r),
 		CanWrite: true, CanControl: true, Subject: claims.Str("sub"),
 	}, nil
+}
+
+// verify checks a bearer token. The verifier is picked from configuration:
+// HS256 runs only with FOLDBASE_JWT_SECRET, ES256 only with a key from
+// FOLDBASE_JWKS_URI. Every other alg (none included) is refused, and no path
+// runs HMAC with a public key.
+func verify(r *http.Request, token string) (jwt.Claims, bool) {
+	p, err := jwt.Parse(token)
+	if err != nil {
+		return nil, false
+	}
+	switch p.Header.Alg {
+	case "HS256":
+		if requireJWKS() {
+			return nil, false
+		}
+		return jwt.Verify(token, secret()) // empty secret never verifies
+	case "ES256":
+		uri := jwksURI()
+		if uri == "" {
+			return nil, false
+		}
+		key, err := keySet(uri).Key(r.Context(), p.Header.Kid)
+		if err != nil || !p.VerifyES256(key) {
+			return nil, false
+		}
+		return p.Claims, checkRegistered(p.Claims)
+	default:
+		return nil, false
+	}
+}
+
+// checkRegistered checks exp (required), nbf, iss and aud of a JWKS token.
+func checkRegistered(c jwt.Claims) bool {
+	now := time.Now()
+	exp, ok := c["exp"].(float64)
+	if !ok || now.After(time.Unix(int64(exp), 0).Add(clockSkew)) {
+		return false
+	}
+	if nbf, ok := c["nbf"].(float64); ok && now.Add(clockSkew).Before(time.Unix(int64(nbf), 0)) {
+		return false
+	}
+	iss := jwtIssuer()
+	if iss == "" || c.Str("iss") != iss {
+		return false
+	}
+	return c.HasAudience(jwtAudience())
 }

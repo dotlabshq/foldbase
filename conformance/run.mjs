@@ -11,7 +11,7 @@
 // scenario, and tears it down.
 
 import { execSync } from 'node:child_process'
-import { bootServer, client, makeChecker, signJwt } from './harness.mjs'
+import { bootServer, client, makeChecker, signHs256With, signJwt, startJwks } from './harness.mjs'
 
 // Each suite expects a fresh database (:memory: gives one per boot). When
 // targeting a persistent DB (Postgres via FB_DB_URL), FB_DB_RESET is a shell
@@ -358,13 +358,59 @@ async function suiteUserJwt(call, c) {
   c.status('user: no token 401', await call('POST', '/v1/query/notes', { body: {} }), 401)
 }
 
-// ── SUITE 4: fail-closed boot (ADR-002) ───────────────────────────────────────
+// ── SUITE 4: JWKS (ADR 0013) — ES256 from auth-service beside HS256 ─────────
+async function suiteJwks(call, c, { jwks }) {
+  const T = (tok) => ({ Authorization: `Bearer ${tok}`, 'X-Tenant-ID': 'acme' })
+  const get = (tok) => call('GET', '/v1/events', { headers: T(tok) })
+  const svcClaims = { sub: 'billing', type: 'service' }
+
+  c.status('jwks: ES256 service token ok', await get(jwks.sign(svcClaims)), 200)
+  c.status('jwks: HS256 service token still ok', await get(svc()), 200)
+  c.status('jwks: aud array containing foldbase ok', await get(jwks.sign({ ...svcClaims, aud: ['realm', 'foldbase'] })), 200)
+  c.status('jwks: wrong aud 401', await get(jwks.sign({ ...svcClaims, aud: 'integrations-vault' })), 401)
+  c.status('jwks: wrong iss 401', await get(jwks.sign({ ...svcClaims, iss: 'http://evil' })), 401)
+  c.status('jwks: expired 401', await get(jwks.sign(svcClaims, { ttl: -120 })), 401)
+  c.status('jwks: unknown kid 401', await get(jwks.sign(svcClaims, { kid: 'nope' })), 401)
+  c.status('jwks: alg none 401', await get(jwks.sign(svcClaims).replace(/^[^.]+/, Buffer.from('{"alg":"none","kid":"k1"}').toString('base64url'))), 401)
+  c.status('jwks: HS256 signed with the public key 401', await get(signHs256With(jwks.publicBytes, svcClaims)), 401)
+
+  // capabilities and tenant rules are unchanged for JWKS tokens
+  const A = T(jwks.sign(svcClaims))
+  c.status('jwks: control plane with ES256 service token', await call('PUT', '/v1/projections', { body: NOTES_DEF, headers: A }), 200)
+  const ap = await call('POST', '/v1/streams/n1', { body: appendBody('n1', 0, 'NoteAdded', { owner: 'u1', text: 'hi', createdAt: 1 }), headers: A })
+  c.eq('jwks: append stamps writtenBy from sub', ap.json?.events?.[0]?.metadata?.writtenBy, 'billing')
+  c.status('jwks: org_id pin mismatch 403', await call('GET', '/v1/events', { headers: { Authorization: `Bearer ${jwks.sign({ ...svcClaims, org_id: 'acme' })}`, 'X-Tenant-ID': 'evil' } }), 403)
+  c.status('jwks: user token rejected in service-jwt 401', await get(jwks.sign({ sub: 'u1', type: 'user', org_id: 'acme' })), 401)
+
+  // auth unreachable after the first fetch: cached keys keep serving
+  jwks.state.down = true
+  c.status('jwks: cached key serves while auth is down', await get(jwks.sign(svcClaims)), 200)
+  jwks.state.down = false
+}
+
+async function suiteJwksRequired(call, c, { jwks }) {
+  const T = (tok) => ({ Authorization: `Bearer ${tok}`, 'X-Tenant-ID': 'acme' })
+  c.status('jwks-required: HS256 refused 401', await call('GET', '/v1/events', { headers: T(svc()) }), 401)
+  c.status('jwks-required: ES256 ok', await call('GET', '/v1/events', { headers: T(jwks.sign({ sub: 'billing', type: 'service' })) }), 200)
+}
+
+// ── SUITE 5: fail-closed boot (ADR-002) ───────────────────────────────────────
 // This one is checked by the runner (boot expected to FAIL), see main().
 
 const SUITES = [
   { name: 'none', env: { FOLDBASE_AUTH: 'none' }, run: suiteNone },
   { name: 'service-jwt', env: { FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_SECRET: SECRET }, run: suiteServiceJwt },
   { name: 'user-jwt', env: { FOLDBASE_AUTH: 'user-jwt', FOLDBASE_JWT_SECRET: SECRET }, run: suiteUserJwt },
+  {
+    name: 'jwks',
+    env: ({ jwks }) => ({ FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_SECRET: SECRET, FOLDBASE_JWKS_URI: jwks.uri, FOLDBASE_JWT_ISSUER: jwks.issuer }),
+    run: suiteJwks,
+  },
+  {
+    name: 'jwks-required',
+    env: ({ jwks }) => ({ FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_SECRET: SECRET, FOLDBASE_JWKS_URI: jwks.uri, FOLDBASE_JWT_ISSUER: jwks.issuer, FOLDBASE_REQUIRE_JWKS: '1' }),
+    run: suiteJwksRequired,
+  },
 ]
 
 // ── runner ────────────────────────────────────────────────────────────────────
@@ -382,20 +428,22 @@ async function main() {
   const { cmd, dir } = parseArgs()
   console.log(`\n▶ conformance: ${cmd}  (cwd ${dir})\n`)
   const all = []
+  const ctx = { jwks: await startJwks() }
 
   for (const suite of SUITES) {
     let server
     const c = makeChecker(suite.name)
     try {
       resetDb() // fresh DB per suite (no-op for :memory:)
-      server = await bootServer({ cmd, dir, env: suite.env })
+      const env = typeof suite.env === 'function' ? suite.env(ctx) : suite.env
+      server = await bootServer({ cmd, dir, env })
     } catch (err) {
       c.ok(`boot (${suite.name})`, false, String(err.message))
       all.push(...c.results)
       continue
     }
     try {
-      await suite.run(client(server.base), c)
+      await suite.run(client(server.base), c, ctx)
     } catch (err) {
       c.ok(`suite threw (${suite.name})`, false, String(err.stack || err))
     } finally {
@@ -416,8 +464,24 @@ async function main() {
       /* expected */
     }
     c.ok('fail-closed: service-jwt without secret refuses boot', booted === false, 'server booted despite missing secret')
+    // ADR 0013: requiring JWKS without a JWKS URI, or a JWKS URI without an issuer, refuses to boot
+    for (const [name, env] of [
+      ['FOLDBASE_REQUIRE_JWKS=1 without FOLDBASE_JWKS_URI', { FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_SECRET: SECRET, FOLDBASE_REQUIRE_JWKS: '1' }],
+      ['FOLDBASE_JWKS_URI without FOLDBASE_JWT_ISSUER', { FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWKS_URI: ctx.jwks.uri }],
+    ]) {
+      let up = false
+      try {
+        const s = await bootServer({ cmd, dir, env })
+        up = true
+        await s.stop()
+      } catch {
+        /* expected */
+      }
+      c.ok(`fail-closed: ${name} refuses boot`, up === false, 'server booted')
+    }
     all.push(...c.results)
   }
+  await ctx.jwks.close()
 
   // report
   const pass = all.filter((r) => r.pass).length

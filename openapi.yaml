@@ -36,7 +36,22 @@ info:
     | `service-jwt` | Service tokens only (`type: "service"` claim). User tokens rejected. |
     | `user-jwt`    | Service tokens (full) **and** user tokens (data-plane query only). |
 
-    Token types (same HS256 realm secret; distinguished by the `type` claim):
+    Two token kinds verify (ADR 0013), chosen by configuration, never by the
+    token's `alg`:
+
+    - **HS256** with the realm secret `FOLDBASE_JWT_SECRET` (standalone use,
+      test suites, and realms not yet moved). `exp` is checked when present.
+    - **ES256** from auth-service, verified against its JWKS
+      (`FOLDBASE_JWKS_URI`): signature by `kid`, `exp` (required), `nbf`,
+      `iss` = `FOLDBASE_JWT_ISSUER`, and `aud` = `FOLDBASE_JWT_AUDIENCE`
+      (default `foldbase`; a string or an array containing it). 30 s clock
+      leeway.
+
+    `FOLDBASE_REQUIRE_JWKS=1` refuses HS256. Every other `alg` (`none`
+    included) is refused. The claims read after verification are the same
+    for both kinds.
+
+    Token types (distinguished by the `type` claim):
 
     | | Tenant source | `X-Tenant-ID` | `X-Auth-*` headers | Control-plane |
     |---|---|---|---|---|
@@ -272,6 +287,10 @@ paths:
         is the StoredEvent JSON. `: ping` comment lines are heartbeats. A
         subscriber that falls too far behind is dropped and should reconnect
         (its cursor makes catch-up lossless).
+
+        The token is checked when the connection opens. A token that expires
+        while the stream is open does not cut it; a reconnect must present a
+        currently valid token.
       parameters:
         - name: type
           in: query
@@ -501,8 +520,8 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: |
-        HS256, realm secret held by the platform broker — app code never holds
-        the signing key. Claims contract:
+        HS256 with the realm secret, or ES256 from auth-service verified through
+        its JWKS (`iss`, `aud`, `exp` checked; see the Auth model). Claims contract:
           `type`   — "service" | "user" (absent ⇒ user)
           `org_id` — user token: the tenant (required);
                      service token: optional narrowing (pins the tenant)

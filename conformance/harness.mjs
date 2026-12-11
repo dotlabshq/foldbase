@@ -9,6 +9,10 @@
 //   DB_URL                   — libsql url; ":memory:" for an ephemeral run
 //   FOLDBASE_AUTH          — none | service-jwt | user-jwt   (ADR-002)
 //   FOLDBASE_JWT_SECRET    — HS256 realm secret (when auth != none)
+//   FOLDBASE_JWKS_URI      — auth-service JWKS; ES256 tokens verify through it (ADR 0013)
+//   FOLDBASE_JWT_ISSUER    — expected `iss` of JWKS tokens (required with a JWKS URI)
+//   FOLDBASE_JWT_AUDIENCE  — expected `aud` of JWKS tokens (default "foldbase")
+//   FOLDBASE_REQUIRE_JWKS  — "1" refuses HS256 tokens
 //   FOLDBASE_ADMIN_TOKEN   — optional control-plane gate in `none` mode (ADR-003)
 //
 // Run:  node run.mjs --cmd "node dist/index.js" --dir /path/to/service
@@ -16,7 +20,8 @@
 // Exit 0 iff every check in every suite passes.
 
 import { spawn } from 'node:child_process'
-import { createHmac } from 'node:crypto'
+import { createHmac, generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
+import { createServer } from 'node:http'
 import net from 'node:net'
 
 // ── JWT (HS256) — byte-identical to @baseworks/auth signHs256Jwt ──────────────
@@ -27,6 +32,45 @@ export function signJwt(claims, secret, ttl = 3600) {
   const h = b64u(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
   const p = b64u(JSON.stringify({ iat: now, exp: now + ttl, ...claims }))
   const sig = createHmac('sha256', secret).update(`${h}.${p}`).digest('base64url')
+  return `${h}.${p}.${sig}`
+}
+
+// ── JWKS stand-in (ADR 0013): auth-service's /.well-known/jwks.json ─────────
+// One ES256 key (kid k1). `sign` mints a token the way auth does; `down`
+// makes the endpoint answer 503; `hits` counts fetches.
+export async function startJwks({ issuer = 'http://auth.conformance', audience = 'foldbase' } = {}) {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'ES256', use: 'sig' }
+  const state = { hits: 0, down: false }
+  const srv = createServer((req, res) => {
+    state.hits++
+    if (state.down) {
+      res.statusCode = 503
+      return res.end('down')
+    }
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ keys: [jwk] }))
+  })
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+  const uri = `http://127.0.0.1:${srv.address().port}/.well-known/jwks.json`
+  function sign(claims, { ttl = 300, kid = 'k1', alg = 'ES256' } = {}) {
+    const now = Math.floor(Date.now() / 1000)
+    const h = b64u(JSON.stringify({ alg, typ: 'JWT', kid }))
+    const p = b64u(JSON.stringify({ iss: issuer, aud: audience, iat: now, exp: now + ttl, ...claims }))
+    const sig = cryptoSign('sha256', Buffer.from(`${h}.${p}`), { key: privateKey, dsaEncoding: 'ieee-p1363' })
+    return `${h}.${p}.${sig.toString('base64url')}`
+  }
+  // the public key's JWK coordinates, for alg-confusion checks
+  const publicBytes = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')])
+  return { uri, issuer, audience, sign, publicBytes, state, close: () => new Promise((r) => srv.close(r)) }
+}
+
+// HS256 with arbitrary key bytes (alg-confusion attempts).
+export function signHs256With(key, claims, ttl = 3600) {
+  const now = Math.floor(Date.now() / 1000)
+  const h = b64u(JSON.stringify({ alg: 'HS256', typ: 'JWT', kid: 'k1' }))
+  const p = b64u(JSON.stringify({ iat: now, exp: now + ttl, ...claims }))
+  const sig = createHmac('sha256', key).update(`${h}.${p}`).digest('base64url')
   return `${h}.${p}.${sig}`
 }
 

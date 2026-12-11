@@ -92,6 +92,14 @@ subscribe-py: build-go
 authoring-py: build-go
     cd clients/python && python3 -m venv .venv && .venv/bin/pip install -q pydantic && .venv/bin/python tests/authoring.py
 
+# TS client token source (string or function, per request and per reconnect) — no server.
+token-ts:
+    cd clients/ts && node --import tsx test/token.mjs
+
+# ADR 0013 end to end: Go binary verifies ES256 through a local JWKS; TS client renews tokens.
+jwks-ts: build-go
+    cd clients/ts && node --import tsx test/jwks.mjs
+
 # TS typed authoring layer test — pure assertions, no server.
 authoring-ts:
     cd clients/ts && node --import tsx test/authoring.mjs
@@ -104,8 +112,8 @@ demo-ts: build-go
 demo-py: build-go
     cd examples/taskboard-py && python3 board.py
 
-# Everything: conformance + realtime + both client smokes + both authoring layers.
-test-all: conformance realtime smoke-ts smoke-py subscribe-ts subscribe-py authoring-ts
+# Everything: conformance + realtime + both client smokes + both authoring layers + token sources.
+test-all: conformance realtime smoke-ts smoke-py subscribe-ts subscribe-py authoring-ts token-ts jwks-ts
 
 # The Spek gate (loop/ACCEPTANCE.md): the single machine oracle that proves the
 # behavioral contract. Exit 0 ⇔ the Go binary upholds openapi.yaml.

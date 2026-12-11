@@ -68,7 +68,7 @@ func main() {
 		names = append(names, d.Name)
 	}
 	log.Printf("[foldbase] Listening on port %s", port)
-	log.Printf("[foldbase] Auth mode: %s", auth.CurrentMode())
+	log.Printf("[foldbase] Auth mode: %s (tokens: %s)", auth.CurrentMode(), auth.TokenKinds())
 	log.Printf("[foldbase] Database: %s (%s)", label, conn.D)
 	log.Printf("[foldbase] Projections: %s", strings.Join(names, ", "))
 

@@ -276,9 +276,39 @@ FOLDBASE_AUTH = none | service-jwt | user-jwt
 | `service-jwt` | backend services only (`type:"service"` token) | `X-Tenant-ID` (required; token `org_id` pins it) |
 | `user-jwt` | services (full) + end users (query-only) | user token's `org_id` claim |
 
-A secured mode without `FOLDBASE_JWT_SECRET`, or production without an
-explicit mode, **refuses to boot**. Control-plane routes (definitions, admin)
-always require a service token when auth is on. Full model: [ADR-002…005](./docs/adr/).
+A secured mode without `FOLDBASE_JWT_SECRET` or `FOLDBASE_JWKS_URI`, or
+production without an explicit mode, **refuses to boot**. Control-plane routes
+(definitions, admin) always require a service token when auth is on. Full model:
+[ADR-002…005](./docs/adr/).
+
+### Tokens: HS256 secret, or auth-service through JWKS
+
+Two token kinds verify, chosen by configuration and never by the token's `alg`:
+
+- **HS256** signed with `FOLDBASE_JWT_SECRET`. For standalone use, test suites,
+  and realms that have not moved yet. `exp` is checked when present.
+- **ES256** issued by auth-service (baseworks ADR 0013), verified against its
+  JWKS at `FOLDBASE_JWKS_URI`: the key is picked by `kid`; `exp` is required;
+  `nbf`, `iss` (`FOLDBASE_JWT_ISSUER`) and `aud` (`FOLDBASE_JWT_AUDIENCE`,
+  default `foldbase`, a string or an array containing it) are checked, with
+  30 s of clock leeway.
+
+Both are accepted side by side. `FOLDBASE_REQUIRE_JWKS=1` refuses HS256, for a
+realm whose services all get their tokens from auth. Any other `alg` (`none`
+included) is refused, and an HS256 token is never checked against a public key.
+
+The JWKS is fetched on the first token that needs it and cached in memory. An
+unknown `kid` refetches, at most once every 30 s; a cache older than 15 min is
+refreshed in the background. If auth cannot be reached the cached keys keep
+serving; until the first fetch succeeds, ES256 tokens are refused (retried
+every 2 s).
+
+**Long connections.** `GET /v1/subscribe` checks the token when the stream
+opens. A token that expires later does not cut an open stream; a reconnect needs
+a valid token (the TS client asks its token function again on every reconnect).
+
+**Removed in 0.6.0:** the fallback to a bare `JWT_SECRET`. Only
+`FOLDBASE_JWT_SECRET` is read.
 
 ## The env contract
 
@@ -288,7 +318,11 @@ always require a service token when auth is on. Full model: [ADR-002…005](./do
 | `DB_URL` | `postgres://…` \| `libsql://…` / `http://sqld:8080` \| `flect://<binding>` \| `:memory:` \| `file:<path>` (default `:memory:`) |
 | `FLECT_BROKER_URL`, `FLECT_TOKEN` | set by Flect in the container; a `flect://` DB_URL resolves its binding with them (ADR-013) |
 | `FOLDBASE_AUTH` | `none` \| `service-jwt` \| `user-jwt` |
-| `FOLDBASE_JWT_SECRET` | HS256 realm secret (secured modes) |
+| `FOLDBASE_JWT_SECRET` | HS256 realm secret (secured modes). A bare `JWT_SECRET` is no longer read (0.6.0) |
+| `FOLDBASE_JWKS_URI` | auth-service's JWKS URL (`…/.well-known/jwks.json`); ES256 tokens verify through it |
+| `FOLDBASE_JWT_ISSUER` | expected `iss` of JWKS tokens; required when `FOLDBASE_JWKS_URI` is set |
+| `FOLDBASE_JWT_AUDIENCE` | expected `aud` of JWKS tokens (default `foldbase`) |
+| `FOLDBASE_REQUIRE_JWKS` | `1` refuses HS256 tokens; needs `FOLDBASE_JWKS_URI` or the server refuses to boot |
 | `FOLDBASE_ADMIN_TOKEN` | optional control-plane gate in `none` mode |
 
 ## Reading history written before a rename

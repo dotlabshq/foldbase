@@ -9,7 +9,7 @@ quickstart) · [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) (layout) ·
 
 The append-only event log + its folded read models + one generic, policy-gated
 query endpoint. **Contract-first**: [openapi.yaml](./openapi.yaml) is the
-source of truth; the [conformance suite](./conformance/run.mjs) (87 HTTP
+source of truth; the [conformance suite](./conformance/run.mjs) (105 HTTP
 checks) locks behavior against the shipped implementation:
 
 - **Go** (`go/`) — the sole backend and released binary. `database/sql`, no ORM
@@ -43,6 +43,17 @@ image, packages, and env vars are all `foldbase`.
   fail-closed boot; control plane needs a `type:"service"` token; service
   tokens select tenant via `X-Tenant-ID` (required, no default; `org_id`
   pins); user tokens are query-only; **no policy bypass for anyone**.
+- **Token verification** (baseworks ADR 0013): HS256 with
+  `FOLDBASE_JWT_SECRET`, and ES256 from auth-service through
+  `FOLDBASE_JWKS_URI` (`iss` = `FOLDBASE_JWT_ISSUER`, `aud` =
+  `FOLDBASE_JWT_AUDIENCE` default `foldbase`, `exp` required).
+  `FOLDBASE_REQUIRE_JWKS=1` refuses HS256. The verifier is picked by
+  configuration per `alg` (`HS256` → secret only, `ES256` → JWKS only, anything
+  else refused); never let a token's header route HMAC onto a public key. JWKS
+  code: `go/internal/jwks` (stdlib only, no JOSE dependency). A bare
+  `JWT_SECRET` is not read (removed in 0.6.0).
+- **SSE** (`/v1/subscribe`): the token is checked when the stream opens; an
+  expiring token does not cut an open stream. Clients renew on reconnect.
 - **Envelope** (ADR-008): `stream_type` is fixed by the stream's first append;
   event ids are UUIDv7 (client MAY supply, server validates); `globalSeq` is
   the total order; log reads page (default 1000, max 10000).
@@ -62,7 +73,7 @@ schemas — prefer it over hand-written wire defs.
 
 ```bash
 just build-go && just test-go     # binary + Go unit tests
-just conformance                  # Go must green all 87 checks
+just conformance                  # Go must green all 105 checks
 just test-all                     # + TS & Python client smokes
 just dev-web                      # taskboard UI on :4000 (own sibling, file db)
 just release-docker <tag>         # ghcr.io/dotlabshq/foldbase:<tag> (Go image)
