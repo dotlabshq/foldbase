@@ -2,6 +2,11 @@
   "name": "@baseworks/foldbase",
   "version": "0.3.0",
   "description": "TypeScript client for foldbase — append, query, and typed projection authoring over HTTP. Zod only; no drizzle, no libsql.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dotlabshq/foldbase.git",
+    "directory": "clients/ts"
+  },
   "type": "module",
   "publishConfig": {
     "access": "public"

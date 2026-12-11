@@ -1,0 +1,77 @@
+# Publish @baseworks/foldbase (clients/ts) to npm when a tag client-vX.Y.Z is pushed.
+#
+# npm trusted publishing: no npm token is stored anywhere. npm trusts this
+# workflow file in this repo (and the `npm` environment) through GitHub's OIDC
+# token, and `--provenance` attaches a signed statement of which commit and
+# workflow built the package. The trusted publisher is set once on npmjs.com
+# (package settings → Trusted publishing): repo dotlabshq/foldbase, workflow
+# release.yml, environment npm.
+#
+# Server releases (the Go binary and the ghcr image) are not published here.
+name: release
+
+on:
+  push:
+    tags: ['client-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOWORK: 'off'
+
+jobs:
+  publish:
+    name: publish @baseworks/foldbase
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # the OIDC token npm trusted publishing and provenance need
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - run: npm install -g npm@11.21.3
+
+      - name: the tag is the client's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(node -p "require('./clients/ts/package.json').version")"
+          if [ "$TAG" != "client-v$version" ]; then
+            echo "::error::tag $TAG does not match clients/ts/package.json version $version (want client-v$version)"
+            exit 1
+          fi
+
+      - name: install
+        working-directory: clients/ts
+        run: npm install --no-audit --no-fund
+      - name: typecheck, build
+        working-directory: clients/ts
+        run: |
+          npm run typecheck
+          npm run build
+      # The smoke test boots the Go binary from go/bin.
+      - name: test against this commit's server
+        run: |
+          (cd go && go build -o bin/foldbase .)
+          (cd clients/ts && npm test && node --import tsx test/authoring.mjs && node --import tsx test/token.mjs)
+
+      - name: publish
+        working-directory: clients/ts
+        run: npm publish --provenance --access public

@@ -1,0 +1,199 @@
+# Build and test the Go server and both clients; run the conformance suites
+# (SQLite and Postgres); check the Go module for known vulnerabilities; build
+# the image and scan it.
+#
+# The checks are the justfile's recipes, run as written (`just` from Ubuntu's
+# apt), so CI and a local `just <recipe>` run the same commands. Two exceptions:
+# conformance-pg resets the database with `docker exec fbpg`, a container name
+# the service container here does not have, so the postgres job runs the same
+# node command with the reset pointed at the service container; and the image
+# job builds go/Dockerfile itself.
+#
+# Not run here:
+# - conformance-libsql, persistence-flect, persistence-turso: they need a
+#   libsql-server (sqld) and a reset command ($FBRESET) the repo does not
+#   define; sqld is published only as :latest. Run them locally.
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 5 * * 1' # Mondays: new CVEs (image, Go module) show up without a push
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOWORK: 'off'
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - name: install just
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends just
+          just --version
+
+      - name: go vet
+        working-directory: go
+        run: go vet ./...
+      - name: go build
+        run: just build-go
+      - name: go test
+        run: just test-go
+
+      # The conformance harness and suites use only node: built-ins.
+      - name: conformance (SQLite)
+        run: just conformance
+      - name: realtime
+        run: just realtime
+      - name: persistence
+        run: just persistence
+
+      # @baseworks/foldbase has no workspace deps and no lockfile: every run
+      # resolves the newest matching releases of zod, tsup, tsx and typescript.
+      - name: ts client — install
+        working-directory: clients/ts
+        run: npm install --no-audit --no-fund
+      - name: ts client — typecheck
+        working-directory: clients/ts
+        run: npm run typecheck
+      - name: ts client — build
+        working-directory: clients/ts
+        run: npm run build
+      - name: ts client — tests
+        run: |
+          just smoke-ts
+          just subscribe-ts
+          just authoring-ts
+          just token-ts
+          just jwks-ts
+
+      # The Python client is dependency-free; authoring-py installs pydantic in a venv.
+      - name: python client — tests
+        run: |
+          python3 --version
+          just smoke-py
+          just subscribe-py
+          just authoring-py
+
+  postgres:
+    name: postgres
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        # postgres:16-alpine on 2026-12-11, the image the justfile's recipes use.
+        image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+        env:
+          POSTGRES_PASSWORD: fb
+          POSTGRES_DB: foldbase
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d foldbase"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - name: install just
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends just
+
+      - name: go build
+        run: just build-go
+      # Each test in its own schema, dropped after.
+      - name: go HTTP tests against Postgres
+        run: just test-go-pg
+      # just conformance-pg, with the reset run in the service container.
+      - name: conformance (Postgres)
+        env:
+          FB_DB_URL: postgres://postgres:fb@localhost:55432/foldbase
+          FB_DB_RESET: docker exec ${{ job.services.postgres.id }} psql -U postgres -d foldbase -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;'
+        run: node conformance/run.mjs --cmd "./bin/foldbase" --dir ./go
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      # Reports only vulnerabilities whose code is reachable from foldbase, in
+      # its modules and in the Go standard library of the toolchain above.
+      - name: govulncheck
+        working-directory: go
+        run: |
+          go version
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  image:
+    name: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build (not pushed)
+        run: docker build --platform linux/amd64 -f go/Dockerfile -t foldbase:ci go
+      - name: runs as non-root (uid 65532), no shell
+        run: |
+          user="$(docker image inspect foldbase:ci --format '{{.Config.User}}')"
+          echo "User: $user"
+          case "$user" in 65532|65532:65532|nonroot|nonroot:nonroot) ;; *) echo "::error::image user is '$user', want 65532"; exit 1 ;; esac
+          if docker run --rm --entrypoint /bin/sh foldbase:ci -c true 2>/dev/null; then
+            echo "::error::the image has a shell"; exit 1
+          fi
+      - name: boots and answers /healthz
+        run: |
+          docker run -d --name fb -p 127.0.0.1:3001:3001 -e FOLDBASE_AUTH=none -e DB_URL=:memory: foldbase:ci
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:3001/healthz && break; sleep 1; done
+          curl -sf http://127.0.0.1:3001/healthz
+          docker rm -f fb
+      - name: trivy (HIGH, CRITICAL with a fix available)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: foldbase:ci
+          version: v0.70.0
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table

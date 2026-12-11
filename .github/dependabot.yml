@@ -1,20 +1,58 @@
+# Version updates: minor and patch only. A major (a new Go or Node line, a new
+# zod major, a new major of an action or a base image) is a change made by hand,
+# with its CHANGELOG entry. The ignore rules name an update type (semver-major),
+# not a dependency or a version, so they are meant for version updates only;
+# Dependabot security updates (enabled in the repository's settings) stay on.
+# GitHub's docs say outright that `update-types` does not touch security updates
+# only for `allow`; whether a security fix that needs a major still gets a PR
+# under this rule is not stated, so check the first such alert.
+#
+# The root package.json has no dependencies (the conformance suites use only
+# node: built-ins), so npm covers clients/ts alone.
 version: 2
 updates:
-  - package-ecosystem: npm
-    directories:
-      - "/"
-      - "/clients/ts"
+  - package-ecosystem: gomod
+    directory: /go
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
       minor-and-patch:
         update-types: [minor, patch]
-  - package-ecosystem: gomod
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+  - package-ecosystem: npm
+    directory: /clients/ts
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+  # pyproject.toml: no required dependencies; pydantic>=2.0 in the extras.
+  - package-ecosystem: pip
+    directory: /clients/python
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+  # go/Dockerfile: the golang builder and the distroless runtime, both by digest.
+  - package-ecosystem: docker
     directory: /go
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
