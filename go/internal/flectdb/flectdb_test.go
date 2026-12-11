@@ -26,15 +26,22 @@ func newFakeSqld(t *testing.T) *fakeSqld {
 	t.Helper()
 	f := &fakeSqld{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		f.seen = append(f.seen, r.Header.Clone())
-		f.mu.Unlock()
 		var req struct {
 			Requests []struct {
 				Type string `json:"type"`
 			} `json:"requests"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		// Only statements count: a pool closing an old connection sends its own request (with
+		// the old token), and it can land after the statement a test is looking at.
+		for _, q := range req.Requests {
+			if q.Type == "execute" {
+				f.mu.Lock()
+				f.seen = append(f.seen, r.Header.Clone())
+				f.mu.Unlock()
+				break
+			}
+		}
 		results := []map[string]any{}
 		for _, q := range req.Requests {
 			resp := map[string]any{"type": q.Type}
@@ -220,6 +227,9 @@ func TestCredentialsAreRenewedBeforeTheyExpire(t *testing.T) {
 			c.Now().Add(15*time.Minute)))
 	})
 	conn := open(t, config(b, c))
+	// The pool ages connections by the wall clock, which this test does not move: without
+	// this an idle connection opened with token-1 can serve the call at 11m.
+	conn.SetMaxIdleConns(0)
 
 	exec(t, conn)
 	if got := db.last(t).Get("Authorization"); got != "Bearer token-1" {
