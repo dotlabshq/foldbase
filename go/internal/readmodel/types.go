@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"regexp"
+	"strings"
 )
 
 // SQLDB is the minimal SQL surface the engine needs — *sql.DB satisfies it,
@@ -114,6 +115,23 @@ func (d *ProjectionDef) TableOf() string {
 	return "read_" + d.Name
 }
 
+// reservedTable reports whether a client-chosen table name is one a projection
+// must never fold into: a rebuild deletes a tenant's rows from its table, so
+// the log and the database's own tables are out of bounds. (foldbase's own
+// tables start with "_", which no identifier can.)
+func reservedTable(name string) bool {
+	switch name {
+	case "events", "information_schema":
+		return true
+	}
+	for _, p := range []string{"sqlite_", "pg_", "libsql_"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateProjection enforces the definition schema (the zod equivalent).
 func ValidateProjection(d *ProjectionDef) error {
 	if !isIdentifier(d.Name) {
@@ -121,6 +139,9 @@ func ValidateProjection(d *ProjectionDef) error {
 	}
 	if d.Table != "" && !isIdentifier(d.Table) {
 		return &ValidationError{"table must be a lowercase identifier"}
+	}
+	if reservedTable(d.Table) {
+		return &ValidationError{"table " + d.Table + " is reserved: a projection's rows are deleted and rewritten by every rebuild"}
 	}
 	for col, typ := range d.Columns {
 		if !isIdentifier(col) {

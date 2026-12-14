@@ -284,6 +284,15 @@ async function suiteNone(call, c) {
   const m2 = await call('POST', '/v1/query/members', { body: {}, headers: T3 })
   c.eq("none: changed definition reaches another tenant's view", m2.json?.rows?.map((r) => r.team), ['core'])
 
+  // a projection may not fold into the log or a system table: a rebuild
+  // deletes the tenant's rows from its table
+  const logBefore = (await call('GET', '/v1/events', { headers: T })).json?.length
+  const onLog = await call('PUT', '/v1/projections', { body: { ...MEMBERS, name: 'grab', table: 'events' }, headers: T })
+  c.status('none: table events is refused', onLog, 400)
+  c.eq('none: the log is untouched by the refused definition', (await call('GET', '/v1/events', { headers: T })).json?.length, logBefore)
+  c.status("none: another projection's table is refused",
+    await call('PUT', '/v1/projections', { body: { ...MEMBERS, name: 'grab', table: 'read_members' }, headers: T }), 400)
+
   // stream read + version
   const ver = await call('GET', '/v1/streams/a1/version', { headers: T })
   c.eq('none: stream version', ver.json?.version, 1)

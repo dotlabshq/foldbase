@@ -9,7 +9,7 @@ quickstart) · [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) (layout) ·
 
 The append-only event log + its folded read models + one generic, policy-gated
 query endpoint. **Contract-first**: [openapi.yaml](./openapi.yaml) is the
-source of truth; the [conformance suite](./conformance/run.mjs) (116 HTTP
+source of truth; the [conformance suite](./conformance/run.mjs) (119 HTTP
 checks) locks behavior against the shipped implementation:
 
 - **Go** (`go/`) — the sole backend and released binary. `database/sql`, no ORM
@@ -36,7 +36,9 @@ image, packages, and env vars are all `foldbase`.
 3. **Table taxonomy is load-bearing.** `events` = truth; `_projections` /
    `_policies` / `_rpc` / `_fold_checkpoints` / `_fold_views` / `_rb_<name>` = definitions and fold state (control-plane data, never queryable);
    `read_<name>` = disposable. The query engine resolves names only through
-   the registry; identifiers are regex-validated (`^[a-z][a-z0-9_]*$`) — no
+   the registry; a projection's `table` may never be the log, a system table
+   or another projection's table (`reservedTable`); identifiers are
+   regex-validated (`^[a-z][a-z0-9_]*$`) — no
    code path may ever place client text in an SQL identifier or fragment.
 
 ## Contracts you must not break
@@ -78,7 +80,7 @@ schemas — prefer it over hand-written wire defs.
 
 ```bash
 just build-go && just test-go     # binary + Go unit tests
-just conformance                  # Go must green all 116 checks
+just conformance                  # Go must green all 119 checks
 just test-all                     # + TS & Python client smokes
 just dev-web                      # taskboard UI on :4000 (own sibling, file db)
 just release-docker <tag>         # ghcr.io/dotlabshq/foldbase:<tag> (Go image)

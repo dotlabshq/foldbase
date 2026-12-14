@@ -883,7 +883,11 @@ components:
         name: { $ref: "#/components/schemas/Identifier" }
         table:
           $ref: "#/components/schemas/Identifier"
-          description: Physical table; defaults to read_<name>.
+          description: >
+            Physical table; defaults to read_<name>. Refused (400) when it
+            names the log (`events`), a database system table (`sqlite_*`,
+            `pg_*`, `libsql_*`, `information_schema`), or the table of another
+            projection: a rebuild deletes the tenant's rows from this table.
         columns:
           type: object
           propertyNames: { pattern: "^[a-z][a-z0-9_]*$" }

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -62,6 +63,12 @@ func (r *Registry) Reload() error {
 		if err := json.Unmarshal([]byte(def), &d); err != nil {
 			prows.Close()
 			return err
+		}
+		if reservedTable(d.Table) {
+			// Stored by a version that accepted it. Never fold into it: a
+			// rebuild would delete from that table.
+			log.Printf("[foldbase] projection %s ignored: its table %s is reserved; register it again without that table", d.Name, d.Table)
+			continue
 		}
 		d.Rev = revOf(&d)
 		projections[d.Name] = &d
@@ -142,6 +149,12 @@ func (r *Registry) SaveProjection(d *ProjectionDef) error {
 	}
 	if err := ValidateProjection(d); err != nil {
 		return err
+	}
+	// Two projections on one table would delete each other's rows on a rebuild.
+	for _, other := range r.ListProjections() {
+		if other.Name != d.Name && other.TableOf() == d.TableOf() {
+			return &ValidationError{"table " + d.TableOf() + " already belongs to projection " + other.Name}
+		}
 	}
 	if err := r.ensureTable(d); err != nil {
 		return err

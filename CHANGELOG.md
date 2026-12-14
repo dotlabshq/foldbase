@@ -56,8 +56,15 @@ and a token pinned to one tenant can no longer change definitions.
   **Rollback:** going back to 0.7 is safe. Before upgrading again after running
   0.7, drop `_fold_checkpoints` and `_fold_views`, or 0.7's folds are folded a
   second time.
-- Conformance: 8 new checks (definitions across tenants, pinned tokens), 116 in
-  all.
+- **Reserved table names.** A projection's optional `table` is refused (400)
+  when it names the log (`events`), a database system table (`sqlite_*`,
+  `pg_*`, `libsql_*`, `information_schema`) or another projection's table.
+  Before, a definition with `table: "events"` was accepted, and its rebuild
+  deleted the calling tenant's events. Only a service token could register
+  one. A definition already stored with such a table is not loaded any more
+  (the boot log names it); register it again without that table.
+- Conformance: 11 new checks (definitions across tenants, pinned tokens,
+  reserved tables), 119 in all.
 
 ## 0.6.1
 
