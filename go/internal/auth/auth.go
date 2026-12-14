@@ -55,8 +55,33 @@ func DeprecationWarning() string {
 }
 
 // JWKS settings (ADR 0013). Read per call, like the rest of the configuration.
-func jwksURI() string   { return env("JWKS_URI") }
-func jwtIssuer() string { return env("JWT_ISSUER") }
+// jwtIssuer is the expected iss: FOLDBASE_JWT_ISSUER, else APP_PUBLIC_URL, which
+// is what auth-service signs with when it is given no issuer. Set but empty: none.
+func jwtIssuer() string {
+	if v, ok := os.LookupEnv("FOLDBASE_JWT_ISSUER"); ok {
+		return v
+	}
+	return strings.TrimRight(strings.TrimSpace(os.Getenv("APP_PUBLIC_URL")), "/")
+}
+
+// jwksURI is where the realm's public keys are: FOLDBASE_JWKS_URI. Unset, it is
+// auth-service's key set under AUTH_SERVICE_URL (the image defaults that to
+// http://auth:3000; workspace ADR 0014), but only when tokens are asked for
+// (FOLDBASE_AUTH is service-jwt or user-jwt) and the issuer is known: a server
+// that runs open, or has no issuer, is as before. Set but empty: none.
+func jwksURI() string {
+	if v, ok := os.LookupEnv("FOLDBASE_JWKS_URI"); ok {
+		return v
+	}
+	if m := env("AUTH"); m != "service-jwt" && m != "user-jwt" {
+		return ""
+	}
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("AUTH_SERVICE_URL")), "/")
+	if base == "" || jwtIssuer() == "" {
+		return ""
+	}
+	return strings.TrimSuffix(base, "/api") + "/api/.well-known/jwks.json"
+}
 func requireJWKS() bool { return env("REQUIRE_JWKS") == "1" }
 func jwtAudience() string {
 	if a := env("JWT_AUDIENCE"); a != "" {

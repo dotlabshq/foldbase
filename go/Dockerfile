@@ -28,5 +28,9 @@ LABEL org.opencontainers.image.source="https://github.com/dotlabshq/foldbase" \
       org.opencontainers.image.description="foldbase server (Go, static binary)"
 COPY --from=build /foldbase /foldbase
 ENV PORT=3001
+# The realm's auth-service, by name (workspace ADR 0014; Flect RFC-0023). With FOLDBASE_AUTH
+# asking for tokens and an issuer known (FOLDBASE_JWT_ISSUER, else APP_PUBLIC_URL), the key
+# set is read from it; FOLDBASE_JWKS_URI still wins, and an empty value means none.
+ENV AUTH_SERVICE_URL=http://auth:3000
 EXPOSE 3001
 ENTRYPOINT ["/foldbase"]
