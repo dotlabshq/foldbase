@@ -24,7 +24,7 @@ polyglot.
 |---|---|
 | `openapi.yaml` | The v1 contract. Every impl + client targets it. |
 | `docs/adr/` | Decisions 001–013 (contract-first, auth, planes, tenant scoping, no-bypass, Go/no-ORM, clients, stream_type, realtime, postgres, TS retirement, libsql, Flect binding). |
-| `conformance/` | `run.mjs` (119 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
+| `conformance/` | `run.mjs` (126 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
 | `go/` | The sole backend (ADR-011) — one static, CGO-free binary, `database/sql`, no ORM (ADR-006). Internals below. |
 | `go/internal/{store,readmodel}` | Event-log repo + the mode-A rules/query engine. |
 | `go/internal/dialect` | The thin storage adapter — SQLite / libsql / PostgreSQL: placeholder rewrite, type map, DDL, introspection (ADR-010/012). |
@@ -60,14 +60,14 @@ polyglot.
 
 ```bash
 just gate               # unit + conformance + realtime — the Spek oracle
-just conformance        # the 119 contract checks (embedded SQLite)
+just conformance        # the 126 contract checks (embedded SQLite)
 just conformance-pg     # the same checks against a real PostgreSQL
 just conformance-libsql # the same checks against a real Turso/sqld
 just test-all        # conformance + realtime + TS & Python client + subscribe smokes
 just dev-web         # taskboard demo UI → http://localhost:4000
 ```
 
-Current status: the Go backend greens **all 119 conformance checks** on embedded
+Current status: the Go backend greens **all 126 conformance checks** on embedded
 SQLite (0.6.0 added 21 checks about tokens), greened the first 105 of them on
 real PostgreSQL, and greened the 87 earlier checks on real Turso/sqld (not
 re-run for 0.6.0; the new checks are about tokens, not storage), plus the 13 realtime checks; both client SDKs

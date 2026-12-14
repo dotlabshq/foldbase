@@ -63,8 +63,18 @@ and a token pinned to one tenant can no longer change definitions.
   deleted the calling tenant's events. Only a service token could register
   one. A definition already stored with such a table is not loaded any more
   (the boot log names it); register it again without that table.
-- Conformance: 11 new checks (definitions across tenants, pinned tokens,
-  reserved tables), 119 in all.
+- **A client-supplied event id is an idempotency key** (#17). ADR-008 said
+  so, but a retry of an append that had landed answered
+  `409 concurrency_conflict`, the same as "someone else wrote". Now the same
+  events with the same ids, sent again, return 200 with the stored events,
+  the original version and `replayed: true`, and write nothing, also after
+  the stream has moved on. Any other use of an id that exists answers the new
+  `409 duplicate_event` (another payload, type, actor, stream, position or
+  tenant). `concurrency_conflict` means only that the stream moved. Ids stay
+  unique across tenants. Appends without ids are unchanged (ADR-017). TS
+  client: `AppendResult.replayed`.
+- Conformance: 18 new checks (definitions across tenants, pinned tokens,
+  reserved tables, idempotent append), 126 in all.
 
 ## 0.6.1
 

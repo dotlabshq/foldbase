@@ -140,8 +140,21 @@ paths:
         append folds it).
 
         `expectedVersion` is the version the caller believes the stream is at
-        (0 for a new stream). On mismatch → 409 with the actual version:
-        re-read, rebase, retry.
+        (0 for a new stream). On mismatch → 409 `concurrency_conflict` with the
+        actual version: re-read, rebase, retry.
+
+        **A client-supplied event `id` is an idempotency key.** When every
+        event of the request carries an id and all of them are already stored
+        in this tenant, on this stream, at the positions this request asks
+        for, with the same type, actor and payload, the request is a retry of
+        an append that landed: the answer is 200 with the stored events, the
+        version that append produced and `replayed: true`. Nothing is written.
+        This is decided before `expectedVersion` is checked, so a retry is
+        safe after the stream has moved on. Any other use of an id that exists
+        (another payload, stream, position or tenant; a batch where only some
+        ids exist; one id twice in a request) → 409 `duplicate_event`. Ids are
+        unique across tenants. After a timeout, send the same request again
+        with the same ids.
 
         Requires a **service token** (user tokens are query-only in v1).
         The service stamps the verified token subject into each stored event's
@@ -165,10 +178,16 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "409":
-          description: Optimistic-concurrency conflict.
+          description: >
+            `concurrency_conflict`: the stream is not at `expectedVersion`.
+            `duplicate_event`: a supplied event id already exists and this
+            request is not a retry of the append that wrote it.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ConcurrencyConflict" }
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/ConcurrencyConflict" }
+                  - { $ref: "#/components/schemas/DuplicateEvent" }
     get:
       operationId: readStream
       tags: [streams]
@@ -641,6 +660,18 @@ components:
           minimum: 0
           description: The stream's actual current version — re-read from here and retry.
 
+    DuplicateEvent:
+      type: object
+      required: [error, id]
+      properties:
+        error: { type: string, const: duplicate_event }
+        id:
+          type: string
+          description: >
+            The first id of the request that already exists. Nothing is said
+            about the event that holds it: it may belong to another tenant.
+        message: { type: string }
+
     NewEvent:
       type: object
       description: The intent to record a fact. The store assigns id/version/globalSeq/recordedAt.
@@ -727,6 +758,12 @@ components:
           type: integer
           minimum: 0
           description: The stream version after this append.
+        replayed:
+          type: boolean
+          description: >
+            Present and true when nothing was written: the request was a retry
+            of an append that had landed (same client-supplied ids, same
+            events). `events` and `version` are that append's.
         projected:
           type: boolean
           description: >

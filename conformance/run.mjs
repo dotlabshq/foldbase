@@ -238,6 +238,21 @@ async function suiteNone(call, c) {
   const cid = '01920000-0000-7000-8000-000000000abc'
   const withId = await call('POST', '/v1/streams/cid1', { body: { expectedVersion: 0, events: [{ id: cid, type: 'NoteAdded', streamId: 'cid1', actor: 't', payload: { owner: 'u1', text: 'x', createdAt: 1 } }] }, headers: T })
   c.eq('none: client-supplied id honored', withId.json?.events?.[0]?.id, cid)
+  // a client-supplied id is an idempotency key (#17): the same append again
+  // returns the original result and writes nothing; any other use of the id
+  // is duplicate_event, and concurrency_conflict keeps meaning "stream moved"
+  const cidBody = { expectedVersion: 0, events: [{ id: cid, type: 'NoteAdded', streamId: 'cid1', actor: 't', payload: { owner: 'u1', text: 'x', createdAt: 1 } }] }
+  const retry = await call('POST', '/v1/streams/cid1', { body: cidBody, headers: T })
+  c.status('none: retry of a landed append 200', retry, 200)
+  c.eq('none: retry returns the stored event', [retry.json?.events?.[0]?.globalSeq, retry.json?.version, retry.json?.replayed], [withId.json?.events?.[0]?.globalSeq, 1, true])
+  c.eq('none: first append is not marked replayed', withId.json?.replayed, undefined)
+  c.eq('none: retry wrote nothing', (await call('GET', '/v1/streams/cid1/version', { headers: T })).json?.version, 1)
+  const dupPayload = await call('POST', '/v1/streams/cid1', { body: { expectedVersion: 0, events: [{ ...cidBody.events[0], payload: { owner: 'u1', text: 'other', createdAt: 1 } }] }, headers: T })
+  c.eq('none: same id, other payload → 409 duplicate_event', [dupPayload.status, dupPayload.json?.error, dupPayload.json?.id], [409, 'duplicate_event', cid])
+  const dupTenant = await call('POST', '/v1/streams/cid1', { body: cidBody, headers: { 'X-Tenant-ID': 't2' } })
+  c.eq('none: id of another tenant → 409 duplicate_event', [dupTenant.status, dupTenant.json?.error], [409, 'duplicate_event'])
+  const moved = await call('POST', '/v1/streams/cid1', { body: { expectedVersion: 0, events: [{ ...cidBody.events[0], id: '01920000-0000-7000-8000-000000000abd' }] }, headers: T })
+  c.eq('none: new id on a moved stream is still concurrency_conflict', [moved.status, moved.json?.error, moved.json?.actual], [409, 'concurrency_conflict', 1])
   c.status('none: invalid client id 400', await call('POST', '/v1/streams/cid2', { body: { expectedVersion: 0, events: [{ id: 'not-a-uuid', type: 'NoteAdded', streamId: 'cid2', actor: 't', payload: {} }] }, headers: T }), 400)
 
   // stream_type: fixed by first append; category filter; conflict → 400

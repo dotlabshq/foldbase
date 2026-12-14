@@ -232,6 +232,11 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 			writeJSON(w, 400, map[string]any{"error": "invalid_append", "message": te.Error()})
 			return
 		}
+		if de, ok := err.(*store.DuplicateError); ok {
+			writeJSON(w, 409, map[string]any{"error": "duplicate_event", "id": de.ID,
+				"message": "an event with this id already exists and this append is not a retry of the one that wrote it"})
+			return
+		}
 		if store.IsUniqueViolation(err) {
 			actual, _ := a.store.StreamVersion(res.Tenant, r.PathValue("streamId"))
 			writeJSON(w, 409, map[string]any{"error": "concurrency_conflict", "actual": actual})
@@ -256,10 +261,17 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 	projected := ferr == nil && a.fold.Folded(res.Tenant, through, seqs)
 	// Publish to live subscribers (SSE). The event is already durable; a slow
 	// subscriber is dropped and reconnects from its cursor — never blocks here.
-	for _, e := range result.Events {
-		a.bus.Publish(res.Tenant, e)
+	// A replayed append wrote nothing: its events were published when they
+	// were written.
+	out := map[string]any{"events": result.Events, "version": result.Version, "projected": projected}
+	if result.Replayed {
+		out["replayed"] = true
+	} else {
+		for _, e := range result.Events {
+			a.bus.Publish(res.Tenant, e)
+		}
 	}
-	writeJSON(w, 200, map[string]any{"events": result.Events, "version": result.Version, "projected": projected})
+	writeJSON(w, 200, out)
 }
 
 func (a *App) readStream(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {

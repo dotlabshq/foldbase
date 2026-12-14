@@ -34,6 +34,12 @@ export interface AppendResult {
   version: number
   /** Whether the read-model fold landed; false ⇒ events durable but a projection is stale. */
   projected: boolean
+  /**
+   * Present and true when nothing was written: the events carried ids an
+   * earlier append already stored, exactly as sent. The result is that
+   * append's (foldbase 0.8).
+   */
+  replayed?: boolean
 }
 
 /**
