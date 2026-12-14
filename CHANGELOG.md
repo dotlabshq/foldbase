@@ -3,6 +3,21 @@
 The TypeScript client has its own changelog: [clients/ts/CHANGELOG.md](./clients/ts/CHANGELOG.md).
 This file starts at 0.6.0; earlier releases are described in their commits.
 
+## 0.7.0
+
+Workspace ADR 0014 and Flect RFC-0023: inside a realm a service is reached by its name. A minor: every 0.6
+configuration that sets `FOLDBASE_JWKS_URI` and `FOLDBASE_JWT_ISSUER` boots as before.
+
+- **`FOLDBASE_JWT_ISSUER` defaults to `APP_PUBLIC_URL`**, which is what auth-service signs with when it is given
+  no issuer.
+- **`FOLDBASE_JWKS_URI` defaults to `<AUTH_SERVICE_URL>/api/.well-known/jwks.json`**, and the image sets
+  `AUTH_SERVICE_URL=http://auth:3000`. The default applies only when `FOLDBASE_AUTH` is `service-jwt` or
+  `user-jwt` and an issuer is known; a server that runs open, or has no issuer, is as before.
+- Explicit values win. A value that is present but empty means "none".
+- **Watch:** a server with `FOLDBASE_AUTH=service-jwt`, `FOLDBASE_JWT_SECRET` and `APP_PUBLIC_URL` set, and no
+  JWKS settings, now also accepts ES256 tokens from `http://auth:3000`. Where there is no such service the key
+  set cannot be fetched and those tokens are refused, as before. Set `FOLDBASE_JWKS_URI=` (empty) to turn it off.
+
 ## 0.6.1
 
 A security patch. No behavior change; every 0.6.0 configuration boots as before.
