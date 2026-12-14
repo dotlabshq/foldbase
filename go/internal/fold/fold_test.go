@@ -306,3 +306,65 @@ func TestPagedCatchUpAndRebuild(t *testing.T) {
 		t.Fatalf("rebuild replayed %d, n=%d; want 10, 10", replayed, count(t, conn, "a"))
 	}
 }
+
+// #16. A database from a version without view revisions: nobody knows which
+// definition built its rows, so every view is stale and one sweep rebuilds
+// each tenant from its log; a second sweep finds nothing to do.
+func TestSweepRebuildsEveryStaleTenant(t *testing.T) {
+	conn := testDB(t)
+	reg := readmodel.NewRegistry(conn, conn.D)
+	if err := reg.Init(); err != nil {
+		t.Fatal(err)
+	}
+	def := *counter
+	if err := reg.SaveProjection(&def); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(conn)
+	// Events the old version never folded for these tenants (the view was
+	// registered by another tenant after they were written).
+	for _, tenant := range []string{"org-a", "org-b"} {
+		for i := 0; i < 3; i++ {
+			if _, err := st.Append(tenant, fmt.Sprintf("s%d", i), "", 0, []store.NewEvent{{Type: "Hit", Actor: "t", Payload: map[string]any{"k": "a"}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := Init(conn); err != nil {
+		t.Fatal(err)
+	}
+	f := New(conn, reg)
+	n, err := f.Sweep()
+	if err != nil || n != 2 {
+		t.Fatalf("sweep rebuilt %d tenants (err %v), want 2", n, err)
+	}
+	for _, tenant := range []string{"org-a", "org-b"} {
+		var got int64
+		if err := conn.QueryRow(`SELECT n FROM read_counter WHERE tenant = ? AND id = 'a'`, tenant).Scan(&got); err != nil || got != 3 {
+			t.Errorf("%s: n=%d err=%v, want 3", tenant, got, err)
+		}
+	}
+	if n, err := f.Sweep(); err != nil || n != 0 {
+		t.Fatalf("second sweep rebuilt %d tenants (err %v), want 0", n, err)
+	}
+	// A changed definition makes them stale again; an append meanwhile is
+	// folded and survives the rebuild.
+	changed := *counter
+	changed.On = map[string]readmodel.OpRule{"Hit": {Op: "upsert", Key: "$.k", Inc: map[string]any{"n": 10}}}
+	if err := reg.SaveProjection(&changed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append("org-a", "s9", "", 0, []store.NewEvent{{Type: "Hit", Actor: "t", Payload: map[string]any{"k": "a"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Ensure("org-a", "counter"); err != nil {
+		t.Fatal(err)
+	}
+	var got int64
+	if err := conn.QueryRow(`SELECT n FROM read_counter WHERE tenant = 'org-a' AND id = 'a'`).Scan(&got); err != nil || got != 40 {
+		t.Errorf("org-a after the change: n=%d err=%v, want 40", got, err)
+	}
+	if stale, _ := f.IsStale("org-b", "counter"); !stale {
+		t.Error("org-b not stale after the definition changed")
+	}
+}

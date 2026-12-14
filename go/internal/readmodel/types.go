@@ -100,6 +100,10 @@ type ProjectionDef struct {
 	Table   string             `json:"table,omitempty"`
 	Columns map[string]string  `json:"columns"`
 	On      map[string]OpRule  `json:"on"`
+
+	// Rev identifies this exact definition: a hash of its stored form, set by
+	// the registry. A view built with another Rev is stale (ADR-016).
+	Rev string `json:"-"`
 }
 
 // TableOf returns the physical table for a definition.

@@ -54,6 +54,7 @@ type dbExec = readmodel.SQLDB
 // fold.Init must have run on db.
 func New(st *store.Store, reg *readmodel.Registry, db *dialect.Conn) http.Handler {
 	a := &App{store: st, reg: reg, db: db, fold: fold.New(db, reg), bus: bus.New()}
+	a.fold.Kick() // views left stale by an upgrade or an interrupted sweep
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", a.health)
@@ -411,6 +412,14 @@ func (a *App) query(w http.ResponseWriter, r *http.Request, res *auth.Resolved) 
 		body = map[string]any{}
 	}
 	ctx := readmodel.AuthCtx{Tenant: res.Tenant, UID: res.Ctx.UID, Role: res.Ctx.Role, Email: res.Ctx.Email}
+	// A view built with an older definition is rebuilt before it is read
+	// (ADR-016) — only for a caller a policy lets in at all.
+	if name := r.PathValue("name"); a.reg.GetPolicy(name, ctx.Role) != nil {
+		if err := a.fold.Ensure(res.Tenant, name); err != nil {
+			fail(w, r, res, "rebuild of "+strconv.Quote(name)+" before query", err)
+			return
+		}
+	}
 	result, err := readmodel.ExecQuery(a.db, a.reg, r.PathValue("name"), body, ctx)
 	if err != nil {
 		mapReadModelErr(w, r, res, "query", err)
@@ -424,6 +433,12 @@ func (a *App) putProjection(w http.ResponseWriter, r *http.Request, res *auth.Re
 		writeErr(w, 403, "control plane requires a service token")
 		return
 	}
+	if res.Pinned {
+		// Definitions are shared by every tenant; a token that may act for one
+		// tenant only must not change them for the others (ADR-016).
+		writeErr(w, 403, "a token pinned to one tenant cannot change definitions")
+		return
+	}
 	var def readmodel.ProjectionDef
 	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
 		writeErr(w, 400, "invalid_definition")
@@ -433,17 +448,32 @@ func (a *App) putProjection(w http.ResponseWriter, r *http.Request, res *auth.Re
 		mapReadModelErr(w, r, res, "save projection "+strconv.Quote(def.Name), err)
 		return
 	}
-	replayed, skipped, err := a.fold.Rebuild(res.Tenant, []string{def.Name})
+	// A definition is shared by every tenant (ADR-016). The calling tenant's
+	// view is rebuilt here when it is stale — a new or changed definition, not
+	// the same one registered again; every other tenant's in the background,
+	// and at the latest before a query reads it.
+	replayed, skipped := 0, 0
+	stale, err := a.fold.IsStale(res.Tenant, def.Name)
+	if err == nil && stale {
+		replayed, skipped, err = a.fold.Rebuild(res.Tenant, []string{def.Name})
+	}
 	if err != nil {
 		fail(w, r, res, "rebuild of "+strconv.Quote(def.Name), err)
 		return
 	}
+	a.fold.Kick()
 	writeJSON(w, 200, map[string]any{"ok": true, "name": def.Name, "rebuiltFrom": replayed, "skipped": skipped})
 }
 
 func (a *App) putPolicy(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
 	if !res.CanControl {
 		writeErr(w, 403, "control plane requires a service token")
+		return
+	}
+	if res.Pinned {
+		// Definitions are shared by every tenant; a token that may act for one
+		// tenant only must not change them for the others (ADR-016).
+		writeErr(w, 403, "a token pinned to one tenant cannot change definitions")
 		return
 	}
 	var def readmodel.PolicyDef
@@ -461,6 +491,12 @@ func (a *App) putPolicy(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 func (a *App) adminReload(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
 	if !res.CanControl {
 		writeErr(w, 403, "control plane requires a service token")
+		return
+	}
+	if res.Pinned {
+		// Definitions are shared by every tenant; a token that may act for one
+		// tenant only must not change them for the others (ADR-016).
+		writeErr(w, 403, "a token pinned to one tenant cannot change definitions")
 		return
 	}
 	if err := a.reg.Reload(); err != nil {

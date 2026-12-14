@@ -3,13 +3,13 @@
 Operating manual for AI coding agents. Read this before wiring an app to
 foldbase or changing it. Companion: [README.md](./README.md) (usage, curl
 quickstart) · [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) (layout) ·
-[docs/adr/](./docs/adr/README.md) (decisions 001–015).
+[docs/adr/](./docs/adr/README.md) (decisions 001–016).
 
 ## What this is
 
 The append-only event log + its folded read models + one generic, policy-gated
 query endpoint. **Contract-first**: [openapi.yaml](./openapi.yaml) is the
-source of truth; the [conformance suite](./conformance/run.mjs) (108 HTTP
+source of truth; the [conformance suite](./conformance/run.mjs) (116 HTTP
 checks) locks behavior against the shipped implementation:
 
 - **Go** (`go/`) — the sole backend and released binary. `database/sql`, no ORM
@@ -26,13 +26,15 @@ image, packages, and env vars are all `foldbase`.
    reorder; never make a fold failure fail an append; never feed a projection
    back into event production. The fold catches up to the log head from the
    tenant's checkpoint in globalSeq order and moves the checkpoint in the same
-   transaction; never fold outside `internal/fold` (ADR-015). Stale views are repairable (`/admin/rebuild`);
+   transaction; never fold outside `internal/fold` (ADR-015). Definitions are
+   shared by every tenant: a changed definition makes every tenant's view stale
+   and `internal/fold` rebuilds it (ADR-016). Stale views are repairable (`/admin/rebuild`);
    fabricated or lost events are not.
 2. **No domain logic in the service.** Folds are declarative rules
    (`upsert`/`inc`/`delete`). If a fold needs cross-aggregate logic, it belongs
    in the owning app (mode B, future), not in the rules engine.
 3. **Table taxonomy is load-bearing.** `events` = truth; `_projections` /
-   `_policies` / `_rpc` / `_fold_checkpoints` = definitions (control-plane data, never queryable);
+   `_policies` / `_rpc` / `_fold_checkpoints` / `_fold_views` / `_rb_<name>` = definitions and fold state (control-plane data, never queryable);
    `read_<name>` = disposable. The query engine resolves names only through
    the registry; identifiers are regex-validated (`^[a-z][a-z0-9_]*$`) — no
    code path may ever place client text in an SQL identifier or fragment.
@@ -76,7 +78,7 @@ schemas — prefer it over hand-written wire defs.
 
 ```bash
 just build-go && just test-go     # binary + Go unit tests
-just conformance                  # Go must green all 108 checks
+just conformance                  # Go must green all 116 checks
 just test-all                     # + TS & Python client smokes
 just dev-web                      # taskboard UI on :4000 (own sibling, file db)
 just release-docker <tag>         # ghcr.io/dotlabshq/foldbase:<tag> (Go image)

@@ -371,10 +371,19 @@ paths:
       description: |
         Definitions are DATA authored by the owning app and pushed on ITS boot,
         like migrations. Registration creates/evolves the `read_<name>` table
-        (additive ALTER only) and always ends with a rebuild for the calling
-        tenant — "events first, definition later" is safe; ordering never
-        matters. The rebuild is one transaction (ADR-015): a query sees the
-        old view or the new one, never a partial one.
+        (additive ALTER only). "Events first, definition later" is safe;
+        ordering never matters.
+
+        A definition is shared by every tenant (ADR-016). When it is new or
+        changed, the calling tenant's view is rebuilt before this returns
+        (`rebuiltFrom`, `skipped`), and every other tenant's in the background,
+        at the latest before a query reads it. The same definition registered
+        again changes nothing: `rebuiltFrom` is 0. A rebuild becomes visible
+        atomically: a query sees the old view or the new one, never a partial
+        one.
+
+        A service token pinned to one tenant (`org_id`) gets 403 here, on
+        `PUT /v1/policies` and on `POST /admin/reload`.
       requestBody:
         required: true
         content:

@@ -185,3 +185,118 @@ func TestRebuildIsAtomic(t *testing.T) {
 		}
 	}
 }
+
+// ── #16: a definition is shared by every tenant ──────────────────────────────
+
+func as(tenant string) map[string]string { return map[string]string{"X-Tenant-ID": tenant} }
+
+func rowsAs(t *testing.T, url, tenant, name string) []map[string]any {
+	t.Helper()
+	res := doAs(t, "POST", url+"/v1/query/"+name, as(tenant), map[string]any{"limit": 1000})
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		b, _ := io.ReadAll(res.Body)
+		t.Fatalf("query %s as %s: %d %s", name, tenant, res.StatusCode, b)
+	}
+	var out struct {
+		Rows []map[string]any `json:"rows"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Rows
+}
+
+func appendAs(t *testing.T, url, tenant, stream string, expected int, typ string, payload map[string]any) {
+	t.Helper()
+	mustStatus(t, doAs(t, "POST", url+"/v1/streams/"+stream, as(tenant), map[string]any{
+		"expectedVersion": expected,
+		"events":          []map[string]any{{"type": typ, "actor": "test", "payload": payload}},
+	}), 200, "append as "+tenant)
+}
+
+// The way baseworks services use foldbase: the app registers its definitions
+// as one tenant ("platform") and writes each organisation's events as that
+// organisation. A changed definition must reach the organisations' views too.
+func TestChangedDefinitionReachesEveryTenant(t *testing.T) {
+	srv := newTestServer(t)
+	v1 := map[string]any{
+		"name": "people", "columns": map[string]any{"name": "text"},
+		"on": map[string]any{"Joined": map[string]any{"op": "upsert", "set": map[string]any{"name": "$.name"}}},
+	}
+	mustStatus(t, doAs(t, "PUT", srv.URL+"/v1/projections", as("platform"), v1), 200, "register v1")
+	mustStatus(t, doAs(t, "PUT", srv.URL+"/v1/policies", as("platform"), map[string]any{"name": "people", "role": "*"}), 200, "policy")
+	appendAs(t, srv.URL, "org-a", "p1", 0, "Joined", map[string]any{"name": "Ada", "team": "core"})
+	appendAs(t, srv.URL, "org-b", "p1", 0, "Joined", map[string]any{"name": "Bo", "team": "ops"})
+
+	// The next release of the app adds a column fed from the same events.
+	v2 := map[string]any{
+		"name": "people", "columns": map[string]any{"name": "text", "team": "text"},
+		"on": map[string]any{"Joined": map[string]any{"op": "upsert", "set": map[string]any{"name": "$.name", "team": "$.team"}}},
+	}
+	mustStatus(t, doAs(t, "PUT", srv.URL+"/v1/projections", as("platform"), v2), 200, "register v2")
+
+	for tenant, team := range map[string]string{"org-a": "core", "org-b": "ops"} {
+		rows := rowsAs(t, srv.URL, tenant, "people")
+		if len(rows) != 1 || fmt.Sprint(rows[0]["team"]) != team {
+			t.Errorf("%s: rows %v, want one row with team=%s (the view kept the old definition)", tenant, rows, team)
+		}
+	}
+}
+
+// A projection registered after the events exist covers every tenant's
+// history, not only the registering tenant's.
+func TestNewProjectionCoversEveryTenantsHistory(t *testing.T) {
+	srv := newTestServer(t)
+	appendAs(t, srv.URL, "org-a", "p1", 0, "Joined", map[string]any{"name": "Ada"})
+	appendAs(t, srv.URL, "org-a", "p2", 0, "Joined", map[string]any{"name": "Al"})
+	appendAs(t, srv.URL, "org-b", "p1", 0, "Joined", map[string]any{"name": "Bo"})
+	mustStatus(t, doAs(t, "PUT", srv.URL+"/v1/projections", as("platform"), map[string]any{
+		"name": "roster", "columns": map[string]any{"name": "text"},
+		"on": map[string]any{"Joined": map[string]any{"op": "upsert", "set": map[string]any{"name": "$.name"}}},
+	}), 200, "register")
+	mustStatus(t, doAs(t, "PUT", srv.URL+"/v1/policies", as("platform"), map[string]any{"name": "roster", "role": "*"}), 200, "policy")
+	if n := len(rowsAs(t, srv.URL, "org-a", "roster")); n != 2 {
+		t.Errorf("org-a: %d rows, want 2", n)
+	}
+	if n := len(rowsAs(t, srv.URL, "org-b", "roster")); n != 1 {
+		t.Errorf("org-b: %d rows, want 1", n)
+	}
+}
+
+// The same definition registered again (every app boot) rebuilds nothing; a
+// changed one rebuilds the calling tenant at once.
+func TestSameDefinitionAgainDoesNotRebuild(t *testing.T) {
+	srv := newTestServer(t)
+	def := func(extra string) map[string]any {
+		cols := map[string]any{"name": "text"}
+		if extra != "" {
+			cols[extra] = "text"
+		}
+		return map[string]any{
+			"name": "people", "columns": cols,
+			"on": map[string]any{"Joined": map[string]any{"op": "upsert", "set": map[string]any{"name": "$.name"}}},
+		}
+	}
+	rebuiltFrom := func(body map[string]any) float64 {
+		res := do(t, "PUT", srv.URL+"/v1/projections", body)
+		defer res.Body.Close()
+		var out struct {
+			RebuiltFrom float64 `json:"rebuiltFrom"`
+		}
+		if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&out) != nil {
+			t.Fatalf("register: %d", res.StatusCode)
+		}
+		return out.RebuiltFrom
+	}
+	appendAs(t, srv.URL, "acme", "p1", 0, "Joined", map[string]any{"name": "Ada"})
+	if n := rebuiltFrom(def("")); n != 1 {
+		t.Errorf("first registration: rebuiltFrom %v, want 1", n)
+	}
+	if n := rebuiltFrom(def("")); n != 0 {
+		t.Errorf("same definition again: rebuiltFrom %v, want 0", n)
+	}
+	if n := rebuiltFrom(def("team")); n != 1 {
+		t.Errorf("changed definition: rebuiltFrom %v, want 1", n)
+	}
+}

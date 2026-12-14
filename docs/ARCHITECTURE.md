@@ -24,7 +24,7 @@ polyglot.
 |---|---|
 | `openapi.yaml` | The v1 contract. Every impl + client targets it. |
 | `docs/adr/` | Decisions 001–013 (contract-first, auth, planes, tenant scoping, no-bypass, Go/no-ORM, clients, stream_type, realtime, postgres, TS retirement, libsql, Flect binding). |
-| `conformance/` | `run.mjs` (108 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
+| `conformance/` | `run.mjs` (116 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
 | `go/` | The sole backend (ADR-011) — one static, CGO-free binary, `database/sql`, no ORM (ADR-006). Internals below. |
 | `go/internal/{store,readmodel}` | Event-log repo + the mode-A rules/query engine. |
 | `go/internal/dialect` | The thin storage adapter — SQLite / libsql / PostgreSQL: placeholder rewrite, type map, DDL, introspection (ADR-010/012). |
@@ -60,14 +60,14 @@ polyglot.
 
 ```bash
 just gate               # unit + conformance + realtime — the Spek oracle
-just conformance        # the 108 contract checks (embedded SQLite)
+just conformance        # the 116 contract checks (embedded SQLite)
 just conformance-pg     # the same checks against a real PostgreSQL
 just conformance-libsql # the same checks against a real Turso/sqld
 just test-all        # conformance + realtime + TS & Python client + subscribe smokes
 just dev-web         # taskboard demo UI → http://localhost:4000
 ```
 
-Current status: the Go backend greens **all 108 conformance checks** on embedded
+Current status: the Go backend greens **all 116 conformance checks** on embedded
 SQLite (0.6.0 added 21 checks about tokens), greened the first 105 of them on
 real PostgreSQL, and greened the 87 earlier checks on real Turso/sqld (not
 re-run for 0.6.0; the new checks are about tokens, not storage), plus the 13 realtime checks; both client SDKs
@@ -82,13 +82,18 @@ pass their query + subscribe smokes.
   managed, never queryable).
 - `_fold_checkpoints` — per tenant, the globalSeq every view is folded up to
   (control-plane, never queryable; ADR-015).
+- `_fold_views` — per tenant and projection, the definition revision its rows
+  were built with; `_rb_<name>` — the table a rebuild folds into before it
+  swaps (ADR-016).
 - `read_<name>` — disposable derived read models; rebuild anytime.
 
 Log-first is the iron rule: the fold runs after the append commits; a fold
 failure only leaves a projection stale (`projected: false`), never invents or
 loses a fact. The fold catches each tenant's views up to the log head in
-globalSeq order, exactly once, and a rebuild runs in one transaction under the
-same lock (ADR-015, `internal/fold`).
+globalSeq order, exactly once, and a rebuild becomes visible atomically
+(ADR-015, `internal/fold`). Definitions are shared by every tenant; a view
+built with an older definition is rebuilt in the background and before a query
+reads it (ADR-016).
 
 ## Storage dialects (ADR-010/012)
 
@@ -105,7 +110,7 @@ behavioral identity on all three back ends.
 
 1. Release the Go image (`ghcr.io/dotlabshq/foldbase`).
 2. `payload`/`metadata` TEXT → `jsonb` (Postgres-only, indexed JSON queries).
-3. ~~Batch/streamed rebuild + atomic projection swap~~ — paged, one-transaction rebuild (ADR-015).
+3. ~~Batch/streamed rebuild + atomic projection swap~~ — paged rebuild beside the view, atomic swap (ADR-015/016).
 4. HS256 → EdDSA + `kid` rotation.
 5. Phase-2 realtime: row-level (policy-filtered read-model change) subscriptions
    for direct end-user consumers.

@@ -269,6 +269,21 @@ async function suiteNone(call, c) {
   c.status('none: rebuild', rb, 200)
   c.ok('none: rebuild rebuiltFrom > 0', (rb.json?.rebuiltFrom ?? 0) > 0)
 
+  // definitions are shared by every tenant (ADR-016): one registered or
+  // changed by tenant t1 reaches the view of tenant t3, history included.
+  const T3 = { 'X-Tenant-ID': 't3' }
+  await call('POST', '/v1/streams/m1', { body: appendBody('m1', 0, 'MemberJoined', { name: 'Ada', team: 'core' }), headers: T3 })
+  const MEMBERS = { name: 'members', columns: { name: 'text' }, on: { MemberJoined: { op: 'upsert', set: { name: '$.name' } } } }
+  const mreg = await call('PUT', '/v1/projections', { body: MEMBERS, headers: T })
+  c.eq('none: new definition rebuilds the calling tenant only from its own log', mreg.json?.rebuiltFrom, (await call('GET', '/v1/events', { headers: T })).json?.length)
+  await call('PUT', '/v1/policies', { body: { name: 'members', role: '*' }, headers: T })
+  const m1 = await call('POST', '/v1/query/members', { body: {}, headers: T3 })
+  c.eq("none: new definition covers another tenant's history", m1.json?.rows?.map((r) => r.name), ['Ada'])
+  c.eq('none: same definition again rebuilds nothing', (await call('PUT', '/v1/projections', { body: MEMBERS, headers: T })).json?.rebuiltFrom, 0)
+  await call('PUT', '/v1/projections', { body: { ...MEMBERS, columns: { name: 'text', team: 'text' }, on: { MemberJoined: { op: 'upsert', set: { name: '$.name', team: '$.team' } } } }, headers: T })
+  const m2 = await call('POST', '/v1/query/members', { body: {}, headers: T3 })
+  c.eq("none: changed definition reaches another tenant's view", m2.json?.rows?.map((r) => r.team), ['core'])
+
   // stream read + version
   const ver = await call('GET', '/v1/streams/a1/version', { headers: T })
   c.eq('none: stream version', ver.json?.version, 1)
@@ -311,6 +326,11 @@ async function suiteServiceJwt(call, c) {
   // pinned + matching header → ok
   const pinnedOk = { Authorization: `Bearer ${svc({ org_id: 'acme' })}`, 'X-Tenant-ID': 'acme' }
   c.status('svc: pin match ok', await call('GET', '/v1/events', { headers: pinnedOk }), 200)
+  // a pinned token acts for one tenant; definitions belong to all (ADR-016)
+  c.status('svc: pinned token cannot PUT projection', await call('PUT', '/v1/projections', { body: NOTES_DEF, headers: pinnedOk }), 403)
+  c.status('svc: pinned token cannot PUT policy', await call('PUT', '/v1/policies', { body: NOTES_POLICY, headers: pinnedOk }), 403)
+  c.status('svc: pinned token cannot reload definitions', await call('POST', '/admin/reload', { body: {}, headers: pinnedOk }), 403)
+  c.status('svc: pinned token may rebuild its own tenant', await call('POST', '/admin/rebuild', { body: {}, headers: pinnedOk }), 200)
 
   // spoof isolation: append under acme while spoofing header is impossible now
   // (header IS the selector for service tokens, so we verify cross-tenant isolation instead)

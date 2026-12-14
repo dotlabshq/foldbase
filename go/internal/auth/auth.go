@@ -163,6 +163,7 @@ type Resolved struct {
 	Ctx        Ctx
 	CanWrite   bool // may append
 	CanControl bool // may use the control plane
+	Pinned     bool // a service token bound to one tenant by its org_id claim
 	Subject    string
 }
 
@@ -261,7 +262,7 @@ func Resolve(r *http.Request) (*Resolved, *Error) {
 	}
 	return &Resolved{
 		Tenant: tenant, Ctx: headerCtx(r),
-		CanWrite: true, CanControl: true, Subject: claims.Str("sub"),
+		CanWrite: true, CanControl: true, Pinned: pin != "", Subject: claims.Str("sub"),
 	}, nil
 }
 

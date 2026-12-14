@@ -1,6 +1,8 @@
 package readmodel
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -61,6 +63,7 @@ func (r *Registry) Reload() error {
 			prows.Close()
 			return err
 		}
+		d.Rev = revOf(&d)
 		projections[d.Name] = &d
 		for evt := range d.On {
 			byEventType[evt] = append(byEventType[evt], &d)
@@ -144,6 +147,10 @@ func (r *Registry) SaveProjection(d *ProjectionDef) error {
 		return err
 	}
 	raw, _ := json.Marshal(d)
+	d.Rev = revOf(d)
+	if cur := r.GetProjection(d.Name); cur != nil && cur.Rev == d.Rev {
+		return nil // the same definition again (every app boot): nothing changes
+	}
 	_, err := r.db.Exec(
 		`INSERT INTO _projections (name, def, updated_at) VALUES (?, ?, ?)
 		 ON CONFLICT(name) DO UPDATE SET def = excluded.def, updated_at = excluded.updated_at`,
@@ -153,6 +160,26 @@ func (r *Registry) SaveProjection(d *ProjectionDef) error {
 		return err
 	}
 	return r.Reload()
+}
+
+// revOf hashes a definition's stored form. encoding/json writes struct fields
+// in order and map keys sorted, so equal definitions hash equal.
+func revOf(d *ProjectionDef) string {
+	raw, _ := json.Marshal(d)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+// Shadow returns a copy of def that folds into a table beside the view
+// (`_rb_<name>`, never queryable), created or widened to the definition's
+// columns. A rebuild fills it and swaps it in (ADR-016).
+func (r *Registry) Shadow(def *ProjectionDef) (*ProjectionDef, error) {
+	sh := *def
+	sh.Table = "_rb_" + def.Name
+	if err := r.ensureTable(&sh); err != nil {
+		return nil, err
+	}
+	return &sh, nil
 }
 
 // SavePolicy validates, upserts, reloads.

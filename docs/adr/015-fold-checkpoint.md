@@ -47,13 +47,13 @@ counted twice or lost.
 - `projected` in the append response is true when the catch-up reached this
   append's events and none of them was skipped.
 
-**A rebuild is one transaction under the same lock.** It reads the head H,
-clears the rebuilt projections, and makes one pass over the log up to H: the
-rebuilt projections take every event, the others only those after the
-checkpoint. The checkpoint becomes H. A query sees the old view or the new one
-(Postgres read committed; SQLite and sqld hold the writer until commit). An
-append that commits during the rebuild has a seq above H and is folded by its
-own catch-up once the lock is free.
+**A rebuild becomes visible in one transaction under the same lock.** It folds
+the log into a table beside the view, then, under the lock, folds what arrived
+meanwhile, catches the other projections up, and replaces the tenant's rows.
+The checkpoint becomes the head. A query sees the old view or the new one, and
+an append that races the rebuild is in the view afterwards. (ADR-016 has the
+details and the reason the replay itself is not inside that transaction: one
+writer on SQLite and sqld.)
 
 **The lock.** One fold or rebuild per tenant at a time: a mutex in the process
 and, on Postgres, `pg_advisory_xact_lock(hashtext('foldbase.fold'),
@@ -76,8 +76,7 @@ taken as current, as that version took them. Nothing is folded twice.
   two paths; the SSE catch-up is unchanged).
 - An append's fold now includes any events the tenant's earlier folds missed.
   A tenant's folds are serialized; different tenants fold in parallel.
-- A rebuild holds the tenant's fold lock for its whole replay. Appends still
-  commit (the append lock is separate) and their folds wait for it.
+- A rebuild holds the tenant's fold lock only while it swaps its rows in.
 - **Rollback.** Going back to a version without checkpoints is safe: it ignores
   the table. Coming forward again after it has run is not: its folds did not
   move the checkpoint, so they would be folded again (`inc` counted twice).

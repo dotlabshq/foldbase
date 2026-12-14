@@ -5,9 +5,30 @@ This file starts at 0.6.0; earlier releases are described in their commits.
 
 ## Unreleased (planned 0.8.0)
 
-The views are folded in log order, exactly once, and a rebuild is atomic
-(ADR-015; issues #14, #15). No API change; every 0.7 configuration boots as
-before.
+The views are folded in log order, exactly once, a rebuild is atomic, and a
+changed definition reaches every tenant (ADR-015, ADR-016; issues #14, #15,
+#16). Every 0.7 configuration boots as before. Two things an app can notice:
+re-registering an unchanged definition no longer rebuilds (`rebuiltFrom: 0`),
+and a token pinned to one tenant can no longer change definitions.
+
+- **A definition change reaches every tenant.** Definitions are shared by all
+  tenants, but `PUT /v1/projections` rebuilt only the calling one. An app that
+  registers as one tenant and writes as others (baseworks services: `platform`
+  and each organisation) left the organisations' views on the old rules: a
+  new projection missed their history, a changed rule mixed old and new rows.
+  Now each view records the revision of the definition that built it; a stale
+  view is rebuilt in the background and, at the latest, before a query reads
+  it. The calling tenant is still rebuilt before the request returns.
+- **Unchanged definitions cost nothing.** Registering the same definition
+  again, as every app boot does, writes nothing and rebuilds nothing. To force
+  a rebuild, call `POST /admin/rebuild`.
+- **Pinned tokens cannot change definitions.** A service token with `org_id`
+  gets 403 on `PUT /v1/projections`, `PUT /v1/policies` and
+  `POST /admin/reload`; it may still rebuild its own tenant.
+- **First boot after the upgrade:** every tenant's views are rebuilt once, in
+  the background, because nothing recorded which definition built them. A
+  tenant's first query waits for its own rebuild if the sweep has not reached
+  it. This also repairs views the old behaviour left incomplete.
 
 - **Fold checkpoint.** A new control-plane table, `_fold_checkpoints`, holds
   per tenant the globalSeq every view is folded up to. After its commit an
@@ -22,17 +43,21 @@ before.
   (Postgres SQLSTATE class 22/23, SQLite constraint or datatype mismatch) is
   skipped for that projection and logged, like a rule that cannot be applied,
   in the live fold and in a rebuild alike. Before, it aborted a rebuild.
-- **Atomic rebuild.** `PUT /v1/projections` and `POST /admin/rebuild` rebuild
-  in one transaction under the tenant's fold lock: a query sees the old view or
-  the new one, and an append racing a rebuild is in the view afterwards. The
-  rebuild reads the log in pages instead of loading all of it.
+- **Atomic rebuild.** A rebuild folds the log into a table beside the view, in
+  pages, and swaps the rows in under the tenant's fold lock: a query sees the
+  old view or the new one, and an append racing a rebuild is in the view
+  afterwards. It no longer loads the whole log, and it does not hold the
+  database's writer for the length of the replay.
 - **`projected`** is true when this append's events were folded; false when a
   rule could not be applied to one of them, or the fold failed (the next
   append's fold will include them).
-- **Upgrade:** the first boot creates the table and starts each tenant at its
-  log head, so nothing is folded twice. **Rollback:** going back to 0.7 is
-  safe. Before upgrading again after running 0.7, drop `_fold_checkpoints`,
-  or 0.7's folds are folded a second time.
+- **Upgrade:** the first boot creates `_fold_checkpoints` and `_fold_views`
+  and starts each tenant at its log head, so nothing is folded twice.
+  **Rollback:** going back to 0.7 is safe. Before upgrading again after running
+  0.7, drop `_fold_checkpoints` and `_fold_views`, or 0.7's folds are folded a
+  second time.
+- Conformance: 8 new checks (definitions across tenants, pinned tokens), 116 in
+  all.
 
 ## 0.6.1
 

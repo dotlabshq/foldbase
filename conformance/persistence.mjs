@@ -147,7 +147,7 @@ async function main() {
     call = client(server.base)
     const again = await call('PUT', '/v1/projections', { headers: H, body: STOCK })
     c.status('boot 3: re-register is accepted', again, 200)
-    c.eq('boot 3: re-register refolds the persisted log', again.json?.rebuiltFrom, 5)
+    c.eq('boot 3: the same definition again rebuilds nothing', again.json?.rebuiltFrom, 0)
     c.eq('boot 3: read model unchanged', strip((await query(call)).json?.rows), expected)
   } catch (err) {
     c.ok('suite ran to completion', false, `${err.message}${server ? `\n${server.log()}` : ''}`)

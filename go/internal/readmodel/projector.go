@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -297,6 +298,29 @@ func Apply(db SQLDB, def *ProjectionDef, e EventLike) error {
 func Clear(db SQLDB, def *ProjectionDef, tenant string) error {
 	if _, err := db.Exec(fmt.Sprintf(`DELETE FROM %s WHERE tenant = ?`, def.TableOf()), tenant); err != nil {
 		return fmt.Errorf("projection %s: %w", def.Name, err)
+	}
+	return nil
+}
+
+// Swap replaces one tenant's rows of a projection with the rows a rebuild
+// folded into its shadow table, and empties the shadow. Run it in the
+// transaction that makes the rebuild visible.
+func Swap(db SQLDB, def, shadow *ProjectionDef, tenant string) error {
+	cols := []string{"tenant", "id"}
+	for c := range def.Columns {
+		cols = append(cols, c)
+	}
+	sort.Strings(cols[2:])
+	cols = append(cols, "updated_at")
+	list := strings.Join(cols, ", ")
+	for _, q := range []string{
+		fmt.Sprintf(`DELETE FROM %s WHERE tenant = ?`, def.TableOf()),
+		fmt.Sprintf(`INSERT INTO %s (%s) SELECT %s FROM %s WHERE tenant = ?`, def.TableOf(), list, list, shadow.TableOf()),
+		fmt.Sprintf(`DELETE FROM %s WHERE tenant = ?`, shadow.TableOf()),
+	} {
+		if _, err := db.Exec(q, tenant); err != nil {
+			return fmt.Errorf("projection %s: %w", def.Name, err)
+		}
 	}
 	return nil
 }
