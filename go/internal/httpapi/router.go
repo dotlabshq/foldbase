@@ -15,6 +15,7 @@ import (
 	"github.com/dotlabshq/foldbase/internal/auth"
 	"github.com/dotlabshq/foldbase/internal/bus"
 	"github.com/dotlabshq/foldbase/internal/dialect"
+	"github.com/dotlabshq/foldbase/internal/fold"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
 )
@@ -42,6 +43,7 @@ type App struct {
 	store *store.Store
 	reg   *readmodel.Registry
 	db    dbExec
+	fold  *fold.Folder
 	bus   *bus.Bus
 }
 
@@ -49,8 +51,9 @@ type App struct {
 type dbExec = readmodel.SQLDB
 
 // New builds the http.Handler.
-func New(st *store.Store, reg *readmodel.Registry, db readmodel.SQLDB) http.Handler {
-	a := &App{store: st, reg: reg, db: db, bus: bus.New()}
+// fold.Init must have run on db.
+func New(st *store.Store, reg *readmodel.Registry, db *dialect.Conn) http.Handler {
+	a := &App{store: st, reg: reg, db: db, fold: fold.New(db, reg), bus: bus.New()}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", a.health)
@@ -237,16 +240,19 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 		return
 	}
 
-	// Fold AFTER the commit (log-first). A fold failure never fails the append.
-	projected := true
-	for _, e := range result.Events {
-		if ferr := readmodel.ApplyEvent(a.db, a.reg, toEventLike(e)); ferr != nil {
-			projected = false
-			log.Printf("[foldbase] projection failed (rebuild will heal): tenant=%q stream=%q event=%s: %s",
-				e.Tenant, e.StreamID, e.Type, dialect.LogText(ferr))
-			break
-		}
+	// Fold AFTER the commit (log-first): catch the tenant's views up to the log
+	// head, in globalSeq order (#14). A fold failure never fails the append; the
+	// checkpoint stays where it was and the next catch-up folds these events.
+	seqs := make([]int64, len(result.Events))
+	for i, e := range result.Events {
+		seqs[i] = e.GlobalSeq
 	}
+	through, ferr := a.fold.CatchUp(res.Tenant)
+	if ferr != nil {
+		log.Printf("[foldbase] fold failed (the next append or a rebuild folds it): tenant=%q stream=%q: %s",
+			res.Tenant, r.PathValue("streamId"), dialect.LogText(ferr))
+	}
+	projected := ferr == nil && a.fold.Folded(res.Tenant, through, seqs)
 	// Publish to live subscribers (SSE). The event is already durable; a slow
 	// subscriber is dropped and reconnects from its cursor — never blocks here.
 	for _, e := range result.Events {
@@ -427,17 +433,12 @@ func (a *App) putProjection(w http.ResponseWriter, r *http.Request, res *auth.Re
 		mapReadModelErr(w, r, res, "save projection "+strconv.Quote(def.Name), err)
 		return
 	}
-	events, err := a.store.ReadAll(res.Tenant, 0, "", 0)
-	if err != nil {
-		fail(w, r, res, "rebuild of "+strconv.Quote(def.Name)+": read log", err)
-		return
-	}
-	skipped, err := readmodel.RebuildProjection(a.db, a.reg, def.Name, res.Tenant, toEventLikes(events))
+	replayed, skipped, err := a.fold.Rebuild(res.Tenant, []string{def.Name})
 	if err != nil {
 		fail(w, r, res, "rebuild of "+strconv.Quote(def.Name), err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "name": def.Name, "rebuiltFrom": len(events), "skipped": skipped})
+	writeJSON(w, 200, map[string]any{"ok": true, "name": def.Name, "rebuiltFrom": replayed, "skipped": skipped})
 }
 
 func (a *App) putPolicy(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
@@ -482,33 +483,21 @@ func (a *App) adminRebuild(w http.ResponseWriter, r *http.Request, res *auth.Res
 		Name string `json:"name"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	events, err := a.store.ReadAll(res.Tenant, 0, "", 0)
-	if err != nil {
-		fail(w, r, res, "rebuild: read log", err)
-		return
-	}
-	els := toEventLikes(events)
-	skipped := 0
+	var names []string
+	what := "every projection"
 	if body.Name != "" {
 		if a.reg.GetProjection(body.Name) == nil {
 			writeJSON(w, 404, map[string]any{"error": "unknown_projection", "name": body.Name})
 			return
 		}
-		n, err := readmodel.RebuildProjection(a.db, a.reg, body.Name, res.Tenant, els)
-		if err != nil {
-			fail(w, r, res, "rebuild of "+strconv.Quote(body.Name), err)
-			return
-		}
-		skipped = n
-	} else {
-		n, err := readmodel.RebuildTenant(a.db, a.reg, res.Tenant, els)
-		if err != nil {
-			fail(w, r, res, "rebuild of every projection", err)
-			return
-		}
-		skipped = n
+		names, what = []string{body.Name}, strconv.Quote(body.Name)
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "rebuiltFrom": len(events), "skipped": skipped})
+	replayed, skipped, err := a.fold.Rebuild(res.Tenant, names)
+	if err != nil {
+		fail(w, r, res, "rebuild of "+what, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "rebuiltFrom": replayed, "skipped": skipped})
 }
 
 func mapReadModelErr(w http.ResponseWriter, r *http.Request, res *auth.Resolved, op string, err error) {
@@ -522,18 +511,6 @@ func mapReadModelErr(w http.ResponseWriter, r *http.Request, res *auth.Resolved,
 	default:
 		fail(w, r, res, op, err)
 	}
-}
-
-func toEventLike(e store.StoredEvent) readmodel.EventLike {
-	return readmodel.EventLike{Type: e.Type, StreamID: e.StreamID, Tenant: e.Tenant, Payload: e.Payload}
-}
-
-func toEventLikes(evs []store.StoredEvent) []readmodel.EventLike {
-	out := make([]readmodel.EventLike, len(evs))
-	for i, e := range evs {
-		out[i] = toEventLike(e)
-	}
-	return out
 }
 
 // logging is a minimal request logger (hono/logger equivalent).

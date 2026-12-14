@@ -305,6 +305,32 @@ func (s *Store) ReadByCorrelation(tenant, correlationID string, limit int64) ([]
 // ReadAll reads the tenant log in global order. streamType "" = every stream;
 // otherwise a category read. limit 0 = unbounded (internal replay).
 func (s *Store) ReadAll(tenant string, fromGlobalSeq int64, streamType string, limit int64) ([]StoredEvent, error) {
+	return readAll(s.db, tenant, fromGlobalSeq, streamType, limit)
+}
+
+// Querier is what a log read needs: the connection, or a transaction that
+// must see the log as of its own snapshot (the fold reads inside its own).
+type Querier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// ReadLog reads a tenant's events after globalSeq `after`, in global order, at
+// most limit of them (0 = unbounded), through q.
+func ReadLog(q Querier, tenant string, after, limit int64) ([]StoredEvent, error) {
+	return readAll(q, tenant, after, "", limit)
+}
+
+// Head is the tenant's highest globalSeq, 0 for a tenant with no events.
+func Head(q Querier, tenant string) (int64, error) {
+	var head sql.NullInt64
+	if err := q.QueryRow(`SELECT MAX(global_seq) FROM events WHERE tenant = ?`, tenant).Scan(&head); err != nil {
+		return 0, err
+	}
+	return head.Int64, nil
+}
+
+func readAll(q Querier, tenant string, fromGlobalSeq int64, streamType string, limit int64) ([]StoredEvent, error) {
 	sqlStr := `SELECT ` + selectCols + ` FROM events WHERE tenant = ? AND global_seq > ?`
 	args := []any{tenant, fromGlobalSeq}
 	if streamType != "" {
@@ -312,8 +338,8 @@ func (s *Store) ReadAll(tenant string, fromGlobalSeq int64, streamType string, l
 		args = append(args, streamType)
 	}
 	sqlStr += ` ORDER BY global_seq ASC`
-	q, args := limitClause(sqlStr, limit, args)
-	rows, err := s.db.Query(q, args...)
+	qs, args := limitClause(sqlStr, limit, args)
+	rows, err := q.Query(qs, args...)
 	return scanEvents(rows, err)
 }
 

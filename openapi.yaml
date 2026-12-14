@@ -131,9 +131,13 @@ paths:
       summary: Append events to a stream (optimistic concurrency).
       description: |
         **Log first, always.** The append commits before the read-model fold
-        runs; a fold failure never fails the append — the response's
-        `projected: false` signals a stale projection, repaired by
-        `POST /admin/rebuild`.
+        runs; a fold failure never fails the append. The fold catches the
+        tenant's views up to the log head in globalSeq order (ADR-015), so it
+        also folds anything an earlier fold missed. The response's
+        `projected: false` means an event of this append was not folded: a
+        rule could not be applied to it (fix the definition, then
+        `POST /admin/rebuild`), or the fold failed on an outage (the next
+        append folds it).
 
         `expectedVersion` is the version the caller believes the stream is at
         (0 for a new stream). On mismatch → 409 with the actual version:
@@ -369,7 +373,8 @@ paths:
         like migrations. Registration creates/evolves the `read_<name>` table
         (additive ALTER only) and always ends with a rebuild for the calling
         tenant — "events first, definition later" is safe; ordering never
-        matters.
+        matters. The rebuild is one transaction (ADR-015): a query sees the
+        old view or the new one, never a partial one.
       requestBody:
         required: true
         content:
@@ -716,8 +721,10 @@ components:
         projected:
           type: boolean
           description: >
-            Whether the read-model fold landed. false = the events are durable
-            but at least one projection is stale; POST /admin/rebuild repairs.
+            Whether this append's events were folded. false = the events are
+            durable but at least one of them is not in a view yet: a rule could
+            not be applied (POST /admin/rebuild after fixing the definition),
+            or the fold failed and the next append's fold will include it.
 
     WhereOps:
       type: object

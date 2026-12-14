@@ -20,6 +20,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/dotlabshq/foldbase/internal/dialect"
+	"github.com/dotlabshq/foldbase/internal/fold"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
 )
@@ -54,6 +55,9 @@ func newTestServer(t *testing.T) *httptest.Server {
 	}
 	reg := readmodel.NewRegistry(conn, conn.D)
 	if err := reg.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fold.Init(conn); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(New(store.New(conn), reg, conn))

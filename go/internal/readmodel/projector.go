@@ -280,6 +280,27 @@ func applyTo(db SQLDB, def *ProjectionDef, e EventLike) error {
 	return err
 }
 
+// Apply folds one event into one projection; an event type the projection has
+// no rule for is a no-op. A rule that cannot be applied is a *FoldError naming
+// the projection.
+func Apply(db SQLDB, def *ProjectionDef, e EventLike) error {
+	if err := applyTo(db, def, e); err != nil {
+		if fe, ok := err.(*FoldError); ok {
+			return &FoldError{fmt.Sprintf("projection %s: %s", def.Name, fe.Msg)}
+		}
+		return fmt.Errorf("projection %s: %w", def.Name, err)
+	}
+	return nil
+}
+
+// Clear deletes one projection's rows for one tenant.
+func Clear(db SQLDB, def *ProjectionDef, tenant string) error {
+	if _, err := db.Exec(fmt.Sprintf(`DELETE FROM %s WHERE tenant = ?`, def.TableOf()), tenant); err != nil {
+		return fmt.Errorf("projection %s: %w", def.Name, err)
+	}
+	return nil
+}
+
 // ApplyEvent folds one event into every projection with a rule for its type.
 func ApplyEvent(db SQLDB, reg *Registry, e EventLike) error {
 	for _, def := range reg.DefsForEvent(e.Type) {

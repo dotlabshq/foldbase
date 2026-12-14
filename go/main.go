@@ -21,6 +21,7 @@ import (
 	"github.com/dotlabshq/foldbase/internal/auth"
 	"github.com/dotlabshq/foldbase/internal/dialect"
 	"github.com/dotlabshq/foldbase/internal/flectdb"
+	"github.com/dotlabshq/foldbase/internal/fold"
 	"github.com/dotlabshq/foldbase/internal/httpapi"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
@@ -55,6 +56,9 @@ func main() {
 	reg := readmodel.NewRegistry(conn, conn.D)
 	if err := reg.Init(); err != nil {
 		log.Fatalf("[foldbase] registry: %v", err)
+	}
+	if err := fold.Init(conn); err != nil {
+		log.Fatalf("[foldbase] %v", err)
 	}
 
 	handler := httpapi.New(st, reg, conn)

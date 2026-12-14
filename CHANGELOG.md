@@ -3,6 +3,37 @@
 The TypeScript client has its own changelog: [clients/ts/CHANGELOG.md](./clients/ts/CHANGELOG.md).
 This file starts at 0.6.0; earlier releases are described in their commits.
 
+## Unreleased (planned 0.8.0)
+
+The views are folded in log order, exactly once, and a rebuild is atomic
+(ADR-015; issues #14, #15). No API change; every 0.7 configuration boots as
+before.
+
+- **Fold checkpoint.** A new control-plane table, `_fold_checkpoints`, holds
+  per tenant the globalSeq every view is folded up to. After its commit an
+  append catches the tenant's views up to the log head, in globalSeq order, in
+  one transaction that also moves the checkpoint. Before, each request folded
+  its own events in whatever order requests finished, so a keyed `set` could
+  end differently from a rebuild.
+- **Nothing lost, nothing counted twice.** A fold that fails on an outage
+  keeps nothing; the next append's fold includes those events (before, they
+  stayed out of the views until a rebuild). An `inc` is applied exactly once.
+- **Refused values are skipped, not fatal.** A value the database refuses
+  (Postgres SQLSTATE class 22/23, SQLite constraint or datatype mismatch) is
+  skipped for that projection and logged, like a rule that cannot be applied,
+  in the live fold and in a rebuild alike. Before, it aborted a rebuild.
+- **Atomic rebuild.** `PUT /v1/projections` and `POST /admin/rebuild` rebuild
+  in one transaction under the tenant's fold lock: a query sees the old view or
+  the new one, and an append racing a rebuild is in the view afterwards. The
+  rebuild reads the log in pages instead of loading all of it.
+- **`projected`** is true when this append's events were folded; false when a
+  rule could not be applied to one of them, or the fold failed (the next
+  append's fold will include them).
+- **Upgrade:** the first boot creates the table and starts each tenant at its
+  log head, so nothing is folded twice. **Rollback:** going back to 0.7 is
+  safe. Before upgrading again after running 0.7, drop `_fold_checkpoints`,
+  or 0.7's folds are folded a second time.
+
 ## 0.6.1
 
 A security patch. No behavior change; every 0.6.0 configuration boots as before.

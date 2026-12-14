@@ -19,6 +19,7 @@ bindings — are a separate series.)
 | [012](./012-libsql-turso.md) | Turso / libsql (sqld) support as a remote SQLite dialect (pure-Go, CGO-free) | accepted |
 | [013](./013-flect-binding.md) | `DB_URL=flect://<binding>`: resolve the database through the Flect broker and renew its credentials | accepted |
 | [014](./014-sealed-fields.md) | Sealed fields: classify at the event type, encrypt per subject beside the log, erase by destroying a key | proposed |
+| [015](./015-fold-checkpoint.md) | Fold to a per-tenant checkpoint in globalSeq order (exactly once); rebuild in one transaction under the fold lock | accepted |
 
 Standing context (decided earlier, reaffirmed): **instance-per-app deployment —
 no shared central foldbase.** Each app runs its own instance as a private

@@ -80,11 +80,15 @@ pass their query + subscribe smokes.
   ids, `stream_type` category (ADR-008).
 - `_projections` / `_policies` / `_rpc` — definitions (data, control-plane
   managed, never queryable).
+- `_fold_checkpoints` — per tenant, the globalSeq every view is folded up to
+  (control-plane, never queryable; ADR-015).
 - `read_<name>` — disposable derived read models; rebuild anytime.
 
 Log-first is the iron rule: the fold runs after the append commits; a fold
 failure only leaves a projection stale (`projected: false`), never invents or
-loses a fact.
+loses a fact. The fold catches each tenant's views up to the log head in
+globalSeq order, exactly once, and a rebuild runs in one transaction under the
+same lock (ADR-015, `internal/fold`).
 
 ## Storage dialects (ADR-010/012)
 
@@ -101,7 +105,7 @@ behavioral identity on all three back ends.
 
 1. Release the Go image (`ghcr.io/dotlabshq/foldbase`).
 2. `payload`/`metadata` TEXT → `jsonb` (Postgres-only, indexed JSON queries).
-3. Batch/streamed rebuild + atomic projection swap (scale).
+3. ~~Batch/streamed rebuild + atomic projection swap~~ — paged, one-transaction rebuild (ADR-015).
 4. HS256 → EdDSA + `kid` rotation.
 5. Phase-2 realtime: row-level (policy-filtered read-model change) subscriptions
    for direct end-user consumers.
