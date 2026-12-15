@@ -4,17 +4,21 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/dotlabshq/foldbase/internal/auth"
 	"github.com/dotlabshq/foldbase/internal/bus"
 	"github.com/dotlabshq/foldbase/internal/dialect"
+	"github.com/dotlabshq/foldbase/internal/fold"
+	"github.com/dotlabshq/foldbase/internal/obs"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
 )
@@ -42,18 +46,76 @@ type App struct {
 	store *store.Store
 	reg   *readmodel.Registry
 	db    dbExec
+	fold  *fold.Folder
 	bus   *bus.Bus
+	mux   http.Handler
+	// maxBody caps an append's body (MAX_BODY_BYTES); every other body is
+	// capped at smallBody.
+	maxBody int64
+	// done is closed by Drain: streams end so a shutdown can finish.
+	done     chan struct{}
+	doneOnce sync.Once
+}
+
+// DefaultMaxBody is the append body limit when MAX_BODY_BYTES is not set.
+const DefaultMaxBody = 8 << 20
+
+// smallBody caps a query, a definition and an admin call.
+const smallBody = 1 << 20
+
+func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.mux.ServeHTTP(w, r) }
+
+// Drain ends the open event streams (their clients reconnect from their
+// cursor). Call it before http.Server.Shutdown, which waits for every open
+// connection and would otherwise wait for a stream that never ends.
+func (a *App) Drain() { a.doneOnce.Do(func() { close(a.done) }) }
+
+// MaxBody is the append body limit in force.
+func (a *App) MaxBody() int64 { return a.maxBody }
+
+// maxBodyFromEnv reads MAX_BODY_BYTES; unset, empty or not a positive number
+// is the default.
+func maxBodyFromEnv() int64 {
+	if n, err := strconv.ParseInt(os.Getenv("MAX_BODY_BYTES"), 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return DefaultMaxBody
+}
+
+// tooLarge answers 413 when err is a body cut off at its limit.
+func tooLarge(w http.ResponseWriter, err error) bool {
+	var mbe *http.MaxBytesError
+	if !errors.As(err, &mbe) {
+		return false
+	}
+	writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+		"error": "body_too_large", "limit": mbe.Limit,
+		"message": "the request body is larger than this server accepts",
+	})
+	return true
+}
+
+// unbounded lifts the server's write and read deadlines from one response: an
+// event stream, or a call that rebuilds a view before it answers.
+func unbounded(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	_ = rc.SetReadDeadline(time.Time{})
 }
 
 // dbExec is the minimal SQL surface the read-model engine needs.
 type dbExec = readmodel.SQLDB
 
 // New builds the http.Handler.
-func New(st *store.Store, reg *readmodel.Registry, db readmodel.SQLDB) http.Handler {
-	a := &App{store: st, reg: reg, db: db, bus: bus.New()}
+// fold.Init must have run on db.
+func New(st *store.Store, reg *readmodel.Registry, db *dialect.Conn) *App {
+	a := &App{store: st, reg: reg, db: db, fold: fold.New(db, reg), bus: bus.New(),
+		maxBody: maxBodyFromEnv(), done: make(chan struct{})}
+	a.fold.Kick() // views left stale by an upgrade or an interrupted sweep
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", a.health)
+	mux.HandleFunc("GET /metrics", a.metrics)
 	mux.HandleFunc("GET /v1/streams/{streamId}/version", a.withAuth(a.streamVersion))
 	mux.HandleFunc("POST /v1/streams/{streamId}", a.withAuth(a.append))
 	mux.HandleFunc("GET /v1/streams/{streamId}", a.withAuth(a.readStream))
@@ -66,12 +128,14 @@ func New(st *store.Store, reg *readmodel.Registry, db readmodel.SQLDB) http.Hand
 	mux.HandleFunc("POST /admin/reload", a.withAuth(a.adminReload))
 	mux.HandleFunc("POST /admin/rebuild", a.withAuth(a.adminRebuild))
 
-	return logging(mux)
+	a.mux = observe(mux)
+	return a
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	noteError(w, status, v)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -86,18 +150,24 @@ type authedHandler func(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 // withAuth resolves the trust boundary once and hands the result to the handler.
 func (a *App) withAuth(h authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		limit := int64(smallBody)
+		if r.Pattern == "POST /v1/streams/{streamId}" {
+			limit = a.maxBody
+		}
+		r.Body = http.MaxBytesReader(under(w), r.Body, limit)
 		res, aerr := auth.Resolve(r)
 		if aerr != nil {
 			writeJSON(w, aerr.Status, map[string]any{"error": aerr.Message})
 			return
 		}
+		infoOf(r).tenant = res.Tenant
 		defer func() {
 			if rec := recover(); rec != nil {
 				text := toStr(rec)
 				if err, ok := rec.(error); ok {
 					text = dialect.LogText(err)
 				}
-				log.Printf("[foldbase] panic: %s: %s", describe(r, res), text)
+				slog.Error(fmt.Sprintf("panic: %s: %s", describe(r, res), text), infoOf(r).attrs()...)
 				writeInternal(w, toStr(rec))
 			}
 		}()
@@ -108,7 +178,7 @@ func (a *App) withAuth(h authedHandler) http.HandlerFunc {
 // fail answers 500 for an operation the database (or anything else) failed,
 // and logs which one. Payloads are never logged.
 func fail(w http.ResponseWriter, r *http.Request, res *auth.Resolved, op string, err error) {
-	log.Printf("[foldbase] %s failed: %s: %s", op, describe(r, res), dialect.LogText(err))
+	slog.Error(fmt.Sprintf("%s failed: %s: %s", op, describe(r, res), dialect.LogText(err)), infoOf(r).attrs()...)
 	writeInternal(w, err.Error())
 }
 
@@ -174,7 +244,10 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 		return
 	}
 	var body appendBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := store.DecodeExact(r.Body, &body); err != nil {
+		if tooLarge(w, err) {
+			return
+		}
 		writeJSON(w, 400, map[string]any{"error": "invalid_append", "message": "body must be a JSON object"})
 		return
 	}
@@ -221,6 +294,7 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 	result, err := a.store.Append(res.Tenant, r.PathValue("streamId"), body.StreamType, *body.ExpectedVersion, body.Events)
 	if err != nil {
 		if ce, ok := err.(*store.ConcurrencyError); ok {
+			obs.AppendConflicts.Inc("concurrency")
 			writeJSON(w, 409, map[string]any{"error": "concurrency_conflict", "actual": ce.Actual})
 			return
 		}
@@ -228,7 +302,14 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 			writeJSON(w, 400, map[string]any{"error": "invalid_append", "message": te.Error()})
 			return
 		}
+		if de, ok := err.(*store.DuplicateError); ok {
+			obs.AppendConflicts.Inc("duplicate")
+			writeJSON(w, 409, map[string]any{"error": "duplicate_event", "id": de.ID,
+				"message": "an event with this id already exists and this append is not a retry of the one that wrote it"})
+			return
+		}
 		if store.IsUniqueViolation(err) {
+			obs.AppendConflicts.Inc("concurrency")
 			actual, _ := a.store.StreamVersion(res.Tenant, r.PathValue("streamId"))
 			writeJSON(w, 409, map[string]any{"error": "concurrency_conflict", "actual": actual})
 			return
@@ -237,22 +318,35 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 		return
 	}
 
-	// Fold AFTER the commit (log-first). A fold failure never fails the append.
-	projected := true
-	for _, e := range result.Events {
-		if ferr := readmodel.ApplyEvent(a.db, a.reg, toEventLike(e)); ferr != nil {
-			projected = false
-			log.Printf("[foldbase] projection failed (rebuild will heal): tenant=%q stream=%q event=%s: %s",
-				e.Tenant, e.StreamID, e.Type, dialect.LogText(ferr))
-			break
-		}
+	// Fold AFTER the commit (log-first): catch the tenant's views up to the log
+	// head, in globalSeq order (#14). A fold failure never fails the append; the
+	// checkpoint stays where it was and the next catch-up folds these events.
+	seqs := make([]int64, len(result.Events))
+	for i, e := range result.Events {
+		seqs[i] = e.GlobalSeq
 	}
+	through, ferr := a.fold.CatchUp(res.Tenant)
+	if ferr != nil {
+		obs.FoldFailures.Inc()
+		slog.Error(fmt.Sprintf("fold failed (the next append or a rebuild folds it): tenant=%q stream=%q: %s",
+			res.Tenant, r.PathValue("streamId"), dialect.LogText(ferr)), infoOf(r).attrs()...)
+	}
+	projected := ferr == nil && a.fold.Folded(res.Tenant, through, seqs)
 	// Publish to live subscribers (SSE). The event is already durable; a slow
 	// subscriber is dropped and reconnects from its cursor — never blocks here.
-	for _, e := range result.Events {
-		a.bus.Publish(res.Tenant, e)
+	// A replayed append wrote nothing: its events were published when they
+	// were written.
+	out := map[string]any{"events": result.Events, "version": result.Version, "projected": projected}
+	if result.Replayed {
+		obs.AppendReplays.Inc()
+		out["replayed"] = true
+	} else {
+		obs.EventsAppended.Add(len(result.Events))
+		for _, e := range result.Events {
+			a.bus.Publish(res.Tenant, e)
+		}
 	}
-	writeJSON(w, 200, map[string]any{"events": result.Events, "version": result.Version, "projected": projected})
+	writeJSON(w, 200, out)
 }
 
 func (a *App) readStream(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
@@ -292,6 +386,7 @@ func (a *App) subscribe(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
+	unbounded(w) // a stream has no deadline; Drain ends it on shutdown
 	typeFilter := r.URL.Query().Get("type")
 	from := int64(0)
 	if q := r.URL.Query().Get("fromGlobalSeq"); q != "" {
@@ -308,6 +403,8 @@ func (a *App) subscribe(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 	// us; the cursor read after it skips whatever catch-up already sent.
 	id, ch, over := a.bus.Subscribe(res.Tenant)
 	defer a.bus.Unsubscribe(res.Tenant, id)
+	obs.SSESubscribers.Inc()
+	defer obs.SSESubscribers.Dec()
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -360,6 +457,8 @@ func (a *App) subscribe(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 		select {
 		case <-r.Context().Done():
 			return
+		case <-a.done: // shutting down; the client reconnects from its cursor
+			return
 		case <-over: // fell behind → end; client reconnects and catches up
 			return
 		case <-ticker.C:
@@ -400,11 +499,21 @@ func (a *App) readAll(w http.ResponseWriter, r *http.Request, res *auth.Resolved
 
 func (a *App) query(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
 	var body map[string]any
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if tooLarge(w, store.DecodeExact(r.Body, &body)) { // numbers in filters stay exact
+		return
+	}
 	if body == nil {
 		body = map[string]any{}
 	}
 	ctx := readmodel.AuthCtx{Tenant: res.Tenant, UID: res.Ctx.UID, Role: res.Ctx.Role, Email: res.Ctx.Email}
+	// A view built with an older definition is rebuilt before it is read
+	// (ADR-016) — only for a caller a policy lets in at all.
+	if name := r.PathValue("name"); a.reg.GetPolicy(name, ctx.Role) != nil {
+		if err := a.fold.Ensure(res.Tenant, name); err != nil {
+			fail(w, r, res, "rebuild of "+strconv.Quote(name)+" before query", err)
+			return
+		}
+	}
 	result, err := readmodel.ExecQuery(a.db, a.reg, r.PathValue("name"), body, ctx)
 	if err != nil {
 		mapReadModelErr(w, r, res, "query", err)
@@ -418,26 +527,40 @@ func (a *App) putProjection(w http.ResponseWriter, r *http.Request, res *auth.Re
 		writeErr(w, 403, "control plane requires a service token")
 		return
 	}
+	if res.Pinned {
+		// Definitions are shared by every tenant; a token that may act for one
+		// tenant only must not change them for the others (ADR-016).
+		writeErr(w, 403, "a token pinned to one tenant cannot change definitions")
+		return
+	}
 	var def readmodel.ProjectionDef
 	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
+		if tooLarge(w, err) {
+			return
+		}
 		writeErr(w, 400, "invalid_definition")
 		return
 	}
+	unbounded(w) // a new or changed definition rebuilds before this answers
 	if err := a.reg.SaveProjection(&def); err != nil {
 		mapReadModelErr(w, r, res, "save projection "+strconv.Quote(def.Name), err)
 		return
 	}
-	events, err := a.store.ReadAll(res.Tenant, 0, "", 0)
-	if err != nil {
-		fail(w, r, res, "rebuild of "+strconv.Quote(def.Name)+": read log", err)
-		return
+	// A definition is shared by every tenant (ADR-016). The calling tenant's
+	// view is rebuilt here when it is stale — a new or changed definition, not
+	// the same one registered again; every other tenant's in the background,
+	// and at the latest before a query reads it.
+	replayed, skipped := 0, 0
+	stale, err := a.fold.IsStale(res.Tenant, def.Name)
+	if err == nil && stale {
+		replayed, skipped, err = a.fold.Rebuild(res.Tenant, []string{def.Name})
 	}
-	skipped, err := readmodel.RebuildProjection(a.db, a.reg, def.Name, res.Tenant, toEventLikes(events))
 	if err != nil {
 		fail(w, r, res, "rebuild of "+strconv.Quote(def.Name), err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "name": def.Name, "rebuiltFrom": len(events), "skipped": skipped})
+	a.fold.Kick()
+	writeJSON(w, 200, map[string]any{"ok": true, "name": def.Name, "rebuiltFrom": replayed, "skipped": skipped})
 }
 
 func (a *App) putPolicy(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
@@ -445,8 +568,17 @@ func (a *App) putPolicy(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 		writeErr(w, 403, "control plane requires a service token")
 		return
 	}
+	if res.Pinned {
+		// Definitions are shared by every tenant; a token that may act for one
+		// tenant only must not change them for the others (ADR-016).
+		writeErr(w, 403, "a token pinned to one tenant cannot change definitions")
+		return
+	}
 	var def readmodel.PolicyDef
 	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
+		if tooLarge(w, err) {
+			return
+		}
 		writeErr(w, 400, "invalid_definition")
 		return
 	}
@@ -462,6 +594,13 @@ func (a *App) adminReload(w http.ResponseWriter, r *http.Request, res *auth.Reso
 		writeErr(w, 403, "control plane requires a service token")
 		return
 	}
+	if res.Pinned {
+		// Definitions are shared by every tenant; a token that may act for one
+		// tenant only must not change them for the others (ADR-016).
+		writeErr(w, 403, "a token pinned to one tenant cannot change definitions")
+		return
+	}
+	unbounded(w)
 	if err := a.reg.Reload(); err != nil {
 		fail(w, r, res, "reload definitions", err)
 		return
@@ -481,34 +620,25 @@ func (a *App) adminRebuild(w http.ResponseWriter, r *http.Request, res *auth.Res
 	var body struct {
 		Name string `json:"name"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	events, err := a.store.ReadAll(res.Tenant, 0, "", 0)
-	if err != nil {
-		fail(w, r, res, "rebuild: read log", err)
+	if tooLarge(w, json.NewDecoder(r.Body).Decode(&body)) {
 		return
 	}
-	els := toEventLikes(events)
-	skipped := 0
+	unbounded(w) // a rebuild takes as long as the tenant's log is
+	var names []string
+	what := "every projection"
 	if body.Name != "" {
 		if a.reg.GetProjection(body.Name) == nil {
 			writeJSON(w, 404, map[string]any{"error": "unknown_projection", "name": body.Name})
 			return
 		}
-		n, err := readmodel.RebuildProjection(a.db, a.reg, body.Name, res.Tenant, els)
-		if err != nil {
-			fail(w, r, res, "rebuild of "+strconv.Quote(body.Name), err)
-			return
-		}
-		skipped = n
-	} else {
-		n, err := readmodel.RebuildTenant(a.db, a.reg, res.Tenant, els)
-		if err != nil {
-			fail(w, r, res, "rebuild of every projection", err)
-			return
-		}
-		skipped = n
+		names, what = []string{body.Name}, strconv.Quote(body.Name)
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "rebuiltFrom": len(events), "skipped": skipped})
+	replayed, skipped, err := a.fold.Rebuild(res.Tenant, names)
+	if err != nil {
+		fail(w, r, res, "rebuild of "+what, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "rebuiltFrom": replayed, "skipped": skipped})
 }
 
 func mapReadModelErr(w http.ResponseWriter, r *http.Request, res *auth.Resolved, op string, err error) {
@@ -522,23 +652,4 @@ func mapReadModelErr(w http.ResponseWriter, r *http.Request, res *auth.Resolved,
 	default:
 		fail(w, r, res, op, err)
 	}
-}
-
-func toEventLike(e store.StoredEvent) readmodel.EventLike {
-	return readmodel.EventLike{Type: e.Type, StreamID: e.StreamID, Tenant: e.Tenant, Payload: e.Payload}
-}
-
-func toEventLikes(evs []store.StoredEvent) []readmodel.EventLike {
-	out := make([]readmodel.EventLike, len(evs))
-	for i, e := range evs {
-		out[i] = toEventLike(e)
-	}
-	return out
-}
-
-// logging is a minimal request logger (hono/logger equivalent).
-func logging(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r)
-	})
 }

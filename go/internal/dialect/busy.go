@@ -3,11 +3,12 @@ package dialect
 import (
 	"errors"
 	"fmt"
-	"log"
 	"math/rand/v2"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/dotlabshq/foldbase/internal/obs"
 )
 
 // A SQLite database takes one writer at a time. A second one is refused with
@@ -52,7 +53,7 @@ func RetryBusy(op string, fn func() error) error {
 		err := fn()
 		if !IsBusy(err) {
 			if err == nil && attempt > 1 {
-				log.Printf("[foldbase] %s: database was locked, succeeded on attempt %d after %s",
+				obs.Warnf("%s: database was locked, succeeded on attempt %d after %s",
 					op, attempt, time.Since(start).Round(time.Millisecond))
 			}
 			return err
@@ -109,4 +110,25 @@ func SQLiteDSN(path string) string {
 		sep = "&"
 	}
 	return path + sep + strings.Join(add, "&")
+}
+
+// IsDataError reports whether err is the database refusing a value or a
+// constraint: Postgres SQLSTATE class 22 (data exception) or 23 (integrity
+// constraint), SQLite "constraint failed" or "datatype mismatch". Such an error
+// is deterministic: the same statement with the same values fails again, so a
+// fold treats it like a rule that cannot be applied, not like an outage.
+func IsDataError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pg sqlState
+	if errors.As(err, &pg) {
+		code := pg.SQLState()
+		return strings.HasPrefix(code, "22") || strings.HasPrefix(code, "23")
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "constraint failed") ||
+		strings.Contains(msg, "SQLITE_CONSTRAINT") ||
+		strings.Contains(msg, "datatype mismatch") ||
+		strings.Contains(msg, "SQLITE_MISMATCH")
 }

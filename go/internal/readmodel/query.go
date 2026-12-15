@@ -1,6 +1,7 @@
 package readmodel
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -231,14 +232,32 @@ func compileGroup(raw any, cols map[string]bool, joiner, empty string) (string, 
 }
 
 // normalize coerces booleans to 0/1 (SQLite has no bool).
+// A number is compared as the integer it was written as when it is one, so a
+// filter on an id past 2^53 finds that id and not its float64 neighbour.
 func normalize(v any) any {
-	if b, ok := v.(bool); ok {
-		if b {
+	switch x := v.(type) {
+	case bool:
+		if x {
 			return 1
 		}
 		return 0
+	case json.Number:
+		return queryNumber(x)
 	}
 	return v
+}
+
+// pageInt reads limit/offset, which arrive as float64 or json.Number.
+func pageInt(raw any) (int, bool) {
+	switch x := raw.(type) {
+	case float64:
+		return int(x), true
+	case json.Number:
+		if i, exact, _ := wholeInt(x); exact {
+			return int(i), true
+		}
+	}
+	return 0, false
 }
 
 // ExecQuery runs a query request against a registered projection, enforcing the
@@ -332,8 +351,8 @@ func ExecQuery(db SQLDB, reg *Registry, name string, request map[string]any, ctx
 
 	limit := defaultLimit
 	if raw, ok := request["limit"]; ok {
-		if f, ok := raw.(float64); ok && f > 0 {
-			limit = int(f)
+		if n, ok := pageInt(raw); ok && n > 0 {
+			limit = n
 		}
 	}
 	if limit > maxLimit {
@@ -341,8 +360,8 @@ func ExecQuery(db SQLDB, reg *Registry, name string, request map[string]any, ctx
 	}
 	offset := 0
 	if raw, ok := request["offset"]; ok {
-		if f, ok := raw.(float64); ok && f >= 0 {
-			offset = int(f)
+		if n, ok := pageInt(raw); ok && n >= 0 {
+			offset = n
 		}
 	}
 

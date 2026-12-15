@@ -131,13 +131,15 @@ function stop(child) {
 
 // ── HTTP client bound to a base url ───────────────────────────────────────────
 export function client(base) {
-  return async function call(method, path, { body, headers = {} } = {}) {
+  // `raw` sends a body as written (and `text` is the answer as written): for
+  // checks about digits, which JSON.stringify/JSON.parse would round past 2^53.
+  return async function call(method, path, { body, raw, headers = {} } = {}) {
     const h = { ...headers }
-    if (body !== undefined) h['Content-Type'] = 'application/json'
+    if (body !== undefined || raw !== undefined) h['Content-Type'] = 'application/json'
     const res = await fetch(`${base}${path}`, {
       method,
       headers: h,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(raw !== undefined ? { body: raw } : body !== undefined ? { body: JSON.stringify(body) } : {}),
     })
     const text = await res.text()
     let json
@@ -146,7 +148,7 @@ export function client(base) {
     } catch {
       json = undefined
     }
-    return { status: res.status, json, text }
+    return { status: res.status, json, text, headers: res.headers }
   }
 }
 

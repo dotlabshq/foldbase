@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,6 +41,16 @@ func ValidID(s string) bool {
 // upgrades a pre-stream_type database in place. Harmless (and error-ignored) on
 // fresh databases and on both dialects — plain ALTER ADD COLUMN.
 const MigrateSQL = `ALTER TABLE events ADD COLUMN stream_type TEXT NOT NULL DEFAULT ''`
+
+// DecodeExact decodes JSON keeping every number as the text it was written
+// with (json.Number). A payload goes through this on the way in and on the
+// way back out of the log, so the log holds the number the client sent: as a
+// float64 an integer past 2^53 is another number (#10, ADR-018).
+func DecodeExact(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
+	dec.UseNumber()
+	return dec.Decode(v)
+}
 
 // NewEvent is the caller-supplied intent to record a fact.
 type NewEvent struct {
@@ -83,6 +95,15 @@ type ConcurrencyError struct{ Actual int64 }
 
 func (e *ConcurrencyError) Error() string {
 	return fmt.Sprintf("concurrency conflict: stream is at version %d", e.Actual)
+}
+
+// DuplicateError is raised when a client-supplied event id already exists and
+// the append is not an exact retry of the one that wrote it. Ids are unique
+// across tenants, so it says nothing about the event that holds the id.
+type DuplicateError struct{ ID string }
+
+func (e *DuplicateError) Error() string {
+	return fmt.Sprintf("duplicate event: id %s already exists", e.ID)
 }
 
 // IsUniqueViolation reports whether err is a UNIQUE constraint failure — the
@@ -136,6 +157,9 @@ func (s *Store) StreamVersion(tenant, streamID string) (int64, error) {
 type AppendResult struct {
 	Events  []StoredEvent `json:"events"`
 	Version int64         `json:"version"`
+	// Replayed: nothing was written; these are the events an earlier append
+	// with the same client-supplied ids stored.
+	Replayed bool `json:"replayed,omitempty"`
 }
 
 // Append writes events to the end of a stream with optimistic concurrency.
@@ -156,11 +180,18 @@ func (s *Store) Append(tenant, streamID, streamType string, expectedVersion int6
 	err := dialect.RetryBusy("append", func() (err error) {
 		res, err = s.appendOnce(tenant, streamID, streamType, expectedVersion, events)
 		switch err.(type) {
-		case *ConcurrencyError, *StreamTypeError:
+		case *ConcurrencyError, *StreamTypeError, *DuplicateError:
 			refused, err = err, nil
 		}
 		return err
 	})
+	if err != nil && IsUniqueViolation(err) {
+		// Another tenant's append took one of these ids between our lookup
+		// and our insert (tenants do not serialize each other on Postgres).
+		if found, id, lerr := lookupIDs(s.db, events); lerr == nil && len(found) > 0 {
+			return nil, &DuplicateError{ID: id}
+		}
+	}
 	if refused != nil {
 		return nil, refused
 	}
@@ -192,6 +223,13 @@ func (s *Store) appendOnce(tenant, streamID, streamType string, expectedVersion 
 		}
 	}
 
+	// A client-supplied id that exists decides the append before the version
+	// does: an exact retry gets its original result, anything else is a
+	// duplicate (#17). Appends without ids pay nothing.
+	if res, err := replay(tx, tenant, streamID, streamType, expectedVersion, events); res != nil || err != nil {
+		return res, err
+	}
+
 	// Version + existing stream type in one aggregate query (all events of a
 	// stream share one stream_type, so MAX() reads it for free).
 	var cur int64
@@ -221,7 +259,7 @@ func (s *Store) appendOnce(tenant, streamID, streamType string, expectedVersion 
 	stored := make([]StoredEvent, 0, len(events))
 	for i, e := range events {
 		version := cur + int64(i) + 1
-		// Client-supplied id wins (idempotency / offline); else generate.
+		// Client-supplied id wins (an idempotency key, ADR-017); else generate.
 		id := e.ID
 		if id == "" {
 			id = s.id()
@@ -272,6 +310,73 @@ func (s *Store) appendOnce(tenant, streamID, streamType string, expectedVersion 
 	return &AppendResult{Events: stored, Version: cur + int64(len(events))}, nil
 }
 
+// lookupIDs reads the stored events that hold a client-supplied id of this
+// batch, in any tenant (ids are unique across tenants), and names the first
+// such id in batch order. An id used twice in the batch is a duplicate.
+func lookupIDs(q Querier, events []NewEvent) (found map[string]StoredEvent, first string, err error) {
+	ids := make([]any, 0, len(events))
+	seen := map[string]bool{}
+	for _, e := range events {
+		if e.ID == "" {
+			continue
+		}
+		if seen[e.ID] {
+			return nil, "", &DuplicateError{ID: e.ID}
+		}
+		seen[e.ID] = true
+		ids = append(ids, e.ID)
+	}
+	if len(ids) == 0 {
+		return nil, "", nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	rows, err := scanEvents(q.Query(`SELECT `+selectCols+` FROM events WHERE id IN (`+marks+`)`, ids...))
+	if err != nil || len(rows) == 0 {
+		return nil, "", err
+	}
+	found = make(map[string]StoredEvent, len(rows))
+	for _, r := range rows {
+		found[r.ID] = r
+	}
+	for _, e := range events {
+		if _, ok := found[e.ID]; ok {
+			return found, e.ID, nil
+		}
+	}
+	return found, "", nil
+}
+
+// replay answers an append whose client-supplied ids already exist. It returns
+// (nil, nil) when none does. When every event of the batch is stored in this
+// tenant, on this stream, at the positions this append asked for and with the
+// same type, actor and payload, the append is a retry of one that landed: the
+// stored events are its result. Otherwise it is a DuplicateError.
+func replay(q Querier, tenant, streamID, streamType string, expectedVersion int64, events []NewEvent) (*AppendResult, error) {
+	found, first, err := lookupIDs(q, events)
+	if err != nil || len(found) == 0 {
+		return nil, err
+	}
+	stored := make([]StoredEvent, 0, len(events))
+	for i, e := range events {
+		st, ok := found[e.ID]
+		if !ok || st.Tenant != tenant || st.StreamID != streamID || st.Version != expectedVersion+int64(i)+1 ||
+			st.Type != e.Type || st.Actor != e.Actor || (streamType != "" && st.StreamType != streamType) {
+			return nil, &DuplicateError{ID: first}
+		}
+		payload := e.Payload
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		a, _ := json.Marshal(payload)
+		b, _ := json.Marshal(st.Payload)
+		if string(a) != string(b) {
+			return nil, &DuplicateError{ID: first}
+		}
+		stored = append(stored, st)
+	}
+	return &AppendResult{Events: stored, Version: expectedVersion + int64(len(events)), Replayed: true}, nil
+}
+
 const selectCols = `global_seq, id, tenant, stream_id, stream_type, version, type, actor, payload, causation_id, correlation_id, metadata, recorded_at`
 
 // limitClause appends a LIMIT when limit > 0 (0 = unbounded, internal replay).
@@ -305,6 +410,32 @@ func (s *Store) ReadByCorrelation(tenant, correlationID string, limit int64) ([]
 // ReadAll reads the tenant log in global order. streamType "" = every stream;
 // otherwise a category read. limit 0 = unbounded (internal replay).
 func (s *Store) ReadAll(tenant string, fromGlobalSeq int64, streamType string, limit int64) ([]StoredEvent, error) {
+	return readAll(s.db, tenant, fromGlobalSeq, streamType, limit)
+}
+
+// Querier is what a log read needs: the connection, or a transaction that
+// must see the log as of its own snapshot (the fold reads inside its own).
+type Querier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// ReadLog reads a tenant's events after globalSeq `after`, in global order, at
+// most limit of them (0 = unbounded), through q.
+func ReadLog(q Querier, tenant string, after, limit int64) ([]StoredEvent, error) {
+	return readAll(q, tenant, after, "", limit)
+}
+
+// Head is the tenant's highest globalSeq, 0 for a tenant with no events.
+func Head(q Querier, tenant string) (int64, error) {
+	var head sql.NullInt64
+	if err := q.QueryRow(`SELECT MAX(global_seq) FROM events WHERE tenant = ?`, tenant).Scan(&head); err != nil {
+		return 0, err
+	}
+	return head.Int64, nil
+}
+
+func readAll(q Querier, tenant string, fromGlobalSeq int64, streamType string, limit int64) ([]StoredEvent, error) {
 	sqlStr := `SELECT ` + selectCols + ` FROM events WHERE tenant = ? AND global_seq > ?`
 	args := []any{tenant, fromGlobalSeq}
 	if streamType != "" {
@@ -312,8 +443,8 @@ func (s *Store) ReadAll(tenant string, fromGlobalSeq int64, streamType string, l
 		args = append(args, streamType)
 	}
 	sqlStr += ` ORDER BY global_seq ASC`
-	q, args := limitClause(sqlStr, limit, args)
-	rows, err := s.db.Query(q, args...)
+	qs, args := limitClause(sqlStr, limit, args)
+	rows, err := q.Query(qs, args...)
 	return scanEvents(rows, err)
 }
 
@@ -333,10 +464,10 @@ func scanEvents(rows *sql.Rows, err error) ([]StoredEvent, error) {
 			&payload, &caus, &corr, &meta, &e.RecordedAt); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(payload), &e.Payload); err != nil {
+		if err := DecodeExact(strings.NewReader(payload), &e.Payload); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(meta), &e.Metadata); err != nil {
+		if err := DecodeExact(strings.NewReader(meta), &e.Metadata); err != nil {
 			return nil, err
 		}
 		if caus.Valid {

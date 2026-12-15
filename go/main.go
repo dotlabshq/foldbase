@@ -8,33 +8,44 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"                  // "pgx" driver for database/sql
+	_ "github.com/jackc/pgx/v5/stdlib"                   // "pgx" driver for database/sql
 	_ "github.com/tursodatabase/libsql-client-go/libsql" // "libsql" driver (Turso / sqld, pure-Go, no CGO)
 	_ "modernc.org/sqlite"
 
 	"github.com/dotlabshq/foldbase/internal/auth"
 	"github.com/dotlabshq/foldbase/internal/dialect"
 	"github.com/dotlabshq/foldbase/internal/flectdb"
+	"github.com/dotlabshq/foldbase/internal/fold"
 	"github.com/dotlabshq/foldbase/internal/httpapi"
+	"github.com/dotlabshq/foldbase/internal/obs"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
 )
 
 func main() {
+	// Logging first, so every later line has a level and a shape (LOG_LEVEL:
+	// error|warn|info|debug, LOG_FORMAT: text|json; see internal/obs).
+	if note := obs.Setup(os.Stderr, os.Getenv("LOG_LEVEL"), os.Getenv("LOG_FORMAT")); note != "" {
+		obs.Warnf("%s", note)
+	}
 	// Fail closed on auth misconfiguration BEFORE opening a database (ADR-002).
 	if err := auth.AssertConfig(); err != nil {
-		log.Fatalf("[foldbase] boot refused: %v", err)
+		obs.Fatalf("boot refused: %v", err)
 	}
 
 	conn, label, err := openDB()
 	if err != nil {
-		log.Fatalf("[foldbase] database: %v", err)
+		obs.Fatalf("database: %v", err)
 	}
 	defer conn.Close()
 
@@ -45,19 +56,27 @@ func main() {
 			continue
 		}
 		if _, err := conn.Exec(stmt); err != nil {
-			log.Fatalf("[foldbase] schema: %v", err)
+			obs.Fatalf("schema: %v", err)
 		}
 	}
-	// Best-effort in-place upgrade for pre-stream_type databases.
-	_, _ = conn.Exec(store.MigrateSQL)
+	// In-place upgrade for pre-stream_type databases. "The column is already
+	// there" is the normal answer; anything else means appends would fail
+	// later, so it fails the boot instead.
+	if _, err := conn.Exec(store.MigrateSQL); err != nil && !dialect.IsDuplicateColumn(err) {
+		obs.Fatalf("schema migration (events.stream_type): %v", err)
+	}
 
 	st := store.New(conn)
 	reg := readmodel.NewRegistry(conn, conn.D)
 	if err := reg.Init(); err != nil {
-		log.Fatalf("[foldbase] registry: %v", err)
+		obs.Fatalf("registry: %v", err)
+	}
+	if err := fold.Init(conn); err != nil {
+		obs.Fatalf("%v", err)
 	}
 
-	handler := httpapi.New(st, reg, conn)
+	app := httpapi.New(st, reg, conn)
+	cfg := serveConfigFromEnv()
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -67,17 +86,92 @@ func main() {
 	for _, d := range reg.ListProjections() {
 		names = append(names, d.Name)
 	}
-	log.Printf("[foldbase] Listening on port %s", port)
-	log.Printf("[foldbase] Auth mode: %s (tokens: %s)", auth.CurrentMode(), auth.TokenKinds())
+	obs.Infof("Listening on port %s", port)
+	obs.Infof("Auth mode: %s (tokens: %s)", auth.CurrentMode(), auth.TokenKinds())
 	if w := auth.DeprecationWarning(); w != "" {
-		log.Printf("[foldbase] %s", w)
+		obs.Warnf("%s", w)
 	}
-	log.Printf("[foldbase] Database: %s (%s)", label, conn.D)
-	log.Printf("[foldbase] Projections: %s", strings.Join(names, ", "))
+	obs.Infof("Database: %s (%s)", label, conn.D)
+	obs.Infof("Projections: %s", strings.Join(names, ", "))
 
-	if err := http.ListenAndServe(":"+port, handler); err != nil {
-		log.Fatalf("[foldbase] serve: %v", err)
+	obs.Infof("Limits: append body %d bytes, write timeout %s, shutdown grace %s",
+		app.MaxBody(), cfg.writeTimeout, cfg.shutdownTimeout)
+
+	ln, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		obs.Fatalf("serve: %v", err)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	if err := serve(ctx, ln, app, app.Drain, cfg); err != nil {
+		obs.Errorf("serve: %v", err)
+		conn.Close()
+		os.Exit(1)
+	}
+	obs.Infof("stopped")
+}
+
+// serveConfig holds the server's time limits. A zero duration means none.
+type serveConfig struct {
+	readHeaderTimeout time.Duration // the request line and headers
+	readTimeout       time.Duration // the whole request, body included
+	writeTimeout      time.Duration // from the end of the headers to the end of the response
+	idleTimeout       time.Duration // a keep-alive connection between requests
+	shutdownTimeout   time.Duration // how long a shutdown waits for requests in flight
+}
+
+// serveConfigFromEnv: the read and idle limits are fixed; the write timeout
+// (HTTP_WRITE_TIMEOUT) and the shutdown grace (SHUTDOWN_TIMEOUT) are seconds
+// from the environment. The grace defaults to 8 s, under docker's 10 s between
+// SIGTERM and SIGKILL.
+func serveConfigFromEnv() serveConfig {
+	return serveConfig{
+		readHeaderTimeout: 10 * time.Second,
+		readTimeout:       30 * time.Second,
+		idleTimeout:       120 * time.Second,
+		writeTimeout:      envSeconds("HTTP_WRITE_TIMEOUT", 60),
+		shutdownTimeout:   envSeconds("SHUTDOWN_TIMEOUT", 8),
+	}
+}
+
+// envSeconds reads a whole number of seconds; unset, empty or not a number is
+// the default, and 0 means no limit.
+func envSeconds(name string, def int) time.Duration {
+	if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n >= 0 {
+		return time.Duration(n) * time.Second
+	}
+	return time.Duration(def) * time.Second
+}
+
+// serve answers requests on ln until ctx ends (SIGTERM), then shuts down:
+// no new connections, drain() ends the open streams, requests in flight get
+// cfg.shutdownTimeout to finish. An append in flight completes its fold. A
+// background rebuild is not waited for: its view stays marked stale and the
+// next boot rebuilds it (ADR-016).
+func serve(ctx context.Context, ln net.Listener, h http.Handler, drain func(), cfg serveConfig) error {
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: cfg.readHeaderTimeout,
+		ReadTimeout:       cfg.readTimeout,
+		WriteTimeout:      cfg.writeTimeout,
+		IdleTimeout:       cfg.idleTimeout,
+	}
+	failed := make(chan error, 1)
+	go func() { failed <- srv.Serve(ln) }()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	obs.Infof("shutting down (up to %s for requests in flight)", cfg.shutdownTimeout)
+	drain()
+	sctx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		srv.Close() // the grace is over: cut what is left
+		return fmt.Errorf("shutdown: requests still in flight after %s: %w", cfg.shutdownTimeout, err)
+	}
+	return nil
 }
 
 // openDB resolves DB_URL to a dialect-aware Conn:

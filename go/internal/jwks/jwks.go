@@ -20,10 +20,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/dotlabshq/foldbase/internal/obs"
 )
 
 // Defaults; a Set's fields may be changed before first use (tests do).
@@ -151,7 +152,7 @@ func (s *Set) fetch(ctx context.Context) {
 	s.triedAt = s.Now()
 	if err != nil {
 		s.lastOK = false
-		log.Printf("[foldbase] JWKS fetch from %s failed (keeping %d cached keys): %v", s.URI, len(s.keys), err)
+		obs.Warnf("JWKS fetch from %s failed (keeping %d cached keys): %v", s.URI, len(s.keys), err)
 		return
 	}
 	s.lastOK = true

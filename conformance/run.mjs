@@ -238,6 +238,21 @@ async function suiteNone(call, c) {
   const cid = '01920000-0000-7000-8000-000000000abc'
   const withId = await call('POST', '/v1/streams/cid1', { body: { expectedVersion: 0, events: [{ id: cid, type: 'NoteAdded', streamId: 'cid1', actor: 't', payload: { owner: 'u1', text: 'x', createdAt: 1 } }] }, headers: T })
   c.eq('none: client-supplied id honored', withId.json?.events?.[0]?.id, cid)
+  // a client-supplied id is an idempotency key (#17): the same append again
+  // returns the original result and writes nothing; any other use of the id
+  // is duplicate_event, and concurrency_conflict keeps meaning "stream moved"
+  const cidBody = { expectedVersion: 0, events: [{ id: cid, type: 'NoteAdded', streamId: 'cid1', actor: 't', payload: { owner: 'u1', text: 'x', createdAt: 1 } }] }
+  const retry = await call('POST', '/v1/streams/cid1', { body: cidBody, headers: T })
+  c.status('none: retry of a landed append 200', retry, 200)
+  c.eq('none: retry returns the stored event', [retry.json?.events?.[0]?.globalSeq, retry.json?.version, retry.json?.replayed], [withId.json?.events?.[0]?.globalSeq, 1, true])
+  c.eq('none: first append is not marked replayed', withId.json?.replayed, undefined)
+  c.eq('none: retry wrote nothing', (await call('GET', '/v1/streams/cid1/version', { headers: T })).json?.version, 1)
+  const dupPayload = await call('POST', '/v1/streams/cid1', { body: { expectedVersion: 0, events: [{ ...cidBody.events[0], payload: { owner: 'u1', text: 'other', createdAt: 1 } }] }, headers: T })
+  c.eq('none: same id, other payload → 409 duplicate_event', [dupPayload.status, dupPayload.json?.error, dupPayload.json?.id], [409, 'duplicate_event', cid])
+  const dupTenant = await call('POST', '/v1/streams/cid1', { body: cidBody, headers: { 'X-Tenant-ID': 't2' } })
+  c.eq('none: id of another tenant → 409 duplicate_event', [dupTenant.status, dupTenant.json?.error], [409, 'duplicate_event'])
+  const moved = await call('POST', '/v1/streams/cid1', { body: { expectedVersion: 0, events: [{ ...cidBody.events[0], id: '01920000-0000-7000-8000-000000000abd' }] }, headers: T })
+  c.eq('none: new id on a moved stream is still concurrency_conflict', [moved.status, moved.json?.error, moved.json?.actual], [409, 'concurrency_conflict', 1])
   c.status('none: invalid client id 400', await call('POST', '/v1/streams/cid2', { body: { expectedVersion: 0, events: [{ id: 'not-a-uuid', type: 'NoteAdded', streamId: 'cid2', actor: 't', payload: {} }] }, headers: T }), 400)
 
   // stream_type: fixed by first append; category filter; conflict → 400
@@ -269,6 +284,56 @@ async function suiteNone(call, c) {
   c.status('none: rebuild', rb, 200)
   c.ok('none: rebuild rebuiltFrom > 0', (rb.json?.rebuiltFrom ?? 0) > 0)
 
+  // definitions are shared by every tenant (ADR-016): one registered or
+  // changed by tenant t1 reaches the view of tenant t3, history included.
+  const T3 = { 'X-Tenant-ID': 't3' }
+  await call('POST', '/v1/streams/m1', { body: appendBody('m1', 0, 'MemberJoined', { name: 'Ada', team: 'core' }), headers: T3 })
+  const MEMBERS = { name: 'members', columns: { name: 'text' }, on: { MemberJoined: { op: 'upsert', set: { name: '$.name' } } } }
+  const mreg = await call('PUT', '/v1/projections', { body: MEMBERS, headers: T })
+  c.eq('none: new definition rebuilds the calling tenant only from its own log', mreg.json?.rebuiltFrom, (await call('GET', '/v1/events', { headers: T })).json?.length)
+  await call('PUT', '/v1/policies', { body: { name: 'members', role: '*' }, headers: T })
+  const m1 = await call('POST', '/v1/query/members', { body: {}, headers: T3 })
+  c.eq("none: new definition covers another tenant's history", m1.json?.rows?.map((r) => r.name), ['Ada'])
+  c.eq('none: same definition again rebuilds nothing', (await call('PUT', '/v1/projections', { body: MEMBERS, headers: T })).json?.rebuiltFrom, 0)
+  await call('PUT', '/v1/projections', { body: { ...MEMBERS, columns: { name: 'text', team: 'text' }, on: { MemberJoined: { op: 'upsert', set: { name: '$.name', team: '$.team' } } } }, headers: T })
+  const m2 = await call('POST', '/v1/query/members', { body: {}, headers: T3 })
+  c.eq("none: changed definition reaches another tenant's view", m2.json?.rows?.map((r) => r.team), ['core'])
+
+  // numbers are kept as sent (#10, ADR-018): past 2^53 a float64 is another
+  // number. Everything here is raw text; JSON.parse would round it again.
+  const BIG = '9007199254740993'
+  await call('PUT', '/v1/projections', { headers: T, body: { name: 'bigs', columns: { n: 'integer', t: 'text', total: 'integer' },
+    on: { BigSeen: { op: 'upsert', key: '$.n', set: { n: '$.n', t: '$.n' }, inc: { total: '$.n' } } } } })
+  await call('PUT', '/v1/policies', { body: { name: 'bigs', role: '*' }, headers: T })
+  const bigApp = await call('POST', '/v1/streams/big1', { headers: T,
+    raw: `{"expectedVersion":0,"events":[{"type":"BigSeen","streamId":"big1","actor":"t","payload":{"n":${BIG}},"metadata":{"trace":${BIG}}},{"type":"BigSeen","streamId":"big1","actor":"t","payload":{"n":9007199254740992}}]}` })
+  c.ok('none: append answers with the number as sent', bigApp.status === 200 && bigApp.text.includes(`"n":${BIG}`) && bigApp.text.includes(`"trace":${BIG}`))
+  c.ok('none: the log keeps the number as sent', (await call('GET', '/v1/streams/big1', { headers: T })).text.includes(`"payload":{"n":${BIG}}`))
+  const bigRows = (await call('POST', '/v1/query/bigs', { headers: T, raw: `{"where":{"n":{"eq":${BIG}}}}` })).text
+  c.ok('none: integer column, text column and key hold it exactly', bigRows.includes(`"id":"${BIG}"`) && bigRows.includes(`"n":${BIG}`) && bigRows.includes(`"t":"${BIG}"`) && bigRows.includes(`"total":${BIG}`))
+  c.ok('none: a filter matches the exact number only', !bigRows.includes('9007199254740992'))
+  const bigSkip = await call('POST', '/v1/streams/big2', { headers: T,
+    raw: `{"expectedVersion":0,"events":[{"type":"BigSeen","streamId":"big2","actor":"t","payload":{"n":123456789012345678901234567890}}]}` })
+  c.ok('none: an integer the column cannot hold is skipped, not rounded', bigSkip.status === 200 && bigSkip.text.includes('"projected":false') && bigSkip.text.includes('"n":123456789012345678901234567890'))
+
+  // a body over the limit is refused, not read (#18): 8 MiB for an append by
+  // default (MAX_BODY_BYTES), 1 MiB for everything else
+  const bigAppend = await call('POST', '/v1/streams/toolarge', { headers: T,
+    raw: `{"expectedVersion":0,"events":[{"type":"NoteAdded","streamId":"toolarge","actor":"t","payload":{"text":"${'x'.repeat(8 * 1024 * 1024)}"}}]}` })
+  c.eq('none: append body over the limit → 413 body_too_large', [bigAppend.status, bigAppend.json?.error, bigAppend.json?.limit], [413, 'body_too_large', 8 * 1024 * 1024])
+  c.eq('none: the refused append wrote nothing', (await call('GET', '/v1/streams/toolarge/version', { headers: T })).json?.version, 0)
+  const bigQuery = await call('POST', '/v1/query/notes', { headers: T, raw: `{"pad":"${'x'.repeat(1024 * 1024)}"}` })
+  c.eq('none: query body over 1 MiB → 413 body_too_large', [bigQuery.status, bigQuery.json?.error], [413, 'body_too_large'])
+
+  // a projection may not fold into the log or a system table: a rebuild
+  // deletes the tenant's rows from its table
+  const logBefore = (await call('GET', '/v1/events', { headers: T })).json?.length
+  const onLog = await call('PUT', '/v1/projections', { body: { ...MEMBERS, name: 'grab', table: 'events' }, headers: T })
+  c.status('none: table events is refused', onLog, 400)
+  c.eq('none: the log is untouched by the refused definition', (await call('GET', '/v1/events', { headers: T })).json?.length, logBefore)
+  c.status("none: another projection's table is refused",
+    await call('PUT', '/v1/projections', { body: { ...MEMBERS, name: 'grab', table: 'read_members' }, headers: T }), 400)
+
   // stream read + version
   const ver = await call('GET', '/v1/streams/a1/version', { headers: T })
   c.eq('none: stream version', ver.json?.version, 1)
@@ -279,12 +344,33 @@ async function suiteNone(call, c) {
   // event id is a UUIDv7 — version nibble (first char of the 3rd group) is '7'
   const eid = hist.json?.[0]?.id ?? ''
   c.ok('none: event id is uuidv7', /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(eid), `id=${eid}`)
+
+  // every answer names its request: the caller's X-Request-Id, or a new one
+  const kept = await call('GET', '/v1/streams/a1/version', { headers: { ...T, 'X-Request-Id': 'conf-req-0001' } })
+  c.eq('none: X-Request-Id is echoed', kept.headers.get('x-request-id'), 'conf-req-0001')
+  const minted = await call('GET', '/v1/streams/a1/version', { headers: { ...T, 'X-Request-Id': 'not an id' } })
+  const mid = minted.headers.get('x-request-id') ?? ''
+  c.ok('none: a missing or malformed X-Request-Id is replaced', /^[A-Za-z0-9._-]{8,128}$/.test(mid), `id=${mid}`)
+
+  // /metrics: Prometheus text, counts by route, never a tenant
+  const m = await call('GET', '/metrics')
+  c.status('none: GET /metrics', m, 200)
+  c.ok('none: /metrics is Prometheus text', (m.headers.get('content-type') ?? '').startsWith('text/plain'), m.headers.get('content-type'))
+  const appended = Number(/^foldbase_events_appended_total (\S+)$/m.exec(m.text)?.[1])
+  c.ok('none: /metrics counts appended events', appended >= 1, `foldbase_events_appended_total=${appended}`)
+  c.ok('none: /metrics counts requests by route',
+    /^http_server_request_duration_seconds_count\{http_request_method="POST",http_route="\/v1\/streams\/\{streamId\}",http_response_status_code="200"\} [1-9]/m.test(m.text))
+  c.ok('none: /metrics names no tenant and no stream', !/tenant=|"t1"|\/streams\/a1/.test(m.text))
 }
 
 // ── SUITE 2: service-jwt mode (ADR-002/003/004) ──────────────────────────────
 async function suiteServiceJwt(call, c) {
   // no token → 401
   c.status('svc: no token 401', await call('GET', '/v1/events', { headers: { 'X-Tenant-ID': 'acme' } }), 401)
+  // /metrics is open like /healthz (no tenant, no data), and a refusal still names its request
+  c.status('svc: /metrics needs no token', await call('GET', '/metrics'), 200)
+  const refused = await call('GET', '/v1/events', { headers: { 'X-Tenant-ID': 'acme', 'X-Request-Id': 'conf-req-0002' } })
+  c.eq('svc: a 401 echoes X-Request-Id', refused.headers.get('x-request-id'), 'conf-req-0002')
   // wrong secret → 401
   const forged = signJwt({ sub: 'x', type: 'service' }, 'wrong-secret-wrong-secret-wrong!')
   c.status('svc: forged token 401', await call('GET', '/v1/events', { headers: { Authorization: `Bearer ${forged}`, 'X-Tenant-ID': 'acme' } }), 401)
@@ -311,6 +397,11 @@ async function suiteServiceJwt(call, c) {
   // pinned + matching header → ok
   const pinnedOk = { Authorization: `Bearer ${svc({ org_id: 'acme' })}`, 'X-Tenant-ID': 'acme' }
   c.status('svc: pin match ok', await call('GET', '/v1/events', { headers: pinnedOk }), 200)
+  // a pinned token acts for one tenant; definitions belong to all (ADR-016)
+  c.status('svc: pinned token cannot PUT projection', await call('PUT', '/v1/projections', { body: NOTES_DEF, headers: pinnedOk }), 403)
+  c.status('svc: pinned token cannot PUT policy', await call('PUT', '/v1/policies', { body: NOTES_POLICY, headers: pinnedOk }), 403)
+  c.status('svc: pinned token cannot reload definitions', await call('POST', '/admin/reload', { body: {}, headers: pinnedOk }), 403)
+  c.status('svc: pinned token may rebuild its own tenant', await call('POST', '/admin/rebuild', { body: {}, headers: pinnedOk }), 200)
 
   // spoof isolation: append under acme while spoofing header is impossible now
   // (header IS the selector for service tokens, so we verify cross-tenant isolation instead)

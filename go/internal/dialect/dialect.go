@@ -161,6 +161,18 @@ func (d Dialect) ExistingColumns(exec interface {
 	return cols, rows.Err()
 }
 
+// IsDuplicateColumn reports whether err is "ALTER TABLE … ADD COLUMN" meeting
+// a column that is already there: the one error an idempotent boot migration
+// may ignore. SQLite and sqld say "duplicate column name"; Postgres answers
+// SQLSTATE 42701.
+func IsDuplicateColumn(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "duplicate column name") || strings.Contains(msg, "42701")
+}
+
 // IsUniqueViolation reports whether err is a UNIQUE constraint failure — the
 // backstop behind optimistic concurrency. SQLite reports it in the message,
 // Postgres via SQLSTATE 23505.

@@ -19,6 +19,11 @@ bindings — are a separate series.)
 | [012](./012-libsql-turso.md) | Turso / libsql (sqld) support as a remote SQLite dialect (pure-Go, CGO-free) | accepted |
 | [013](./013-flect-binding.md) | `DB_URL=flect://<binding>`: resolve the database through the Flect broker and renew its credentials | accepted |
 | [014](./014-sealed-fields.md) | Sealed fields: classify at the event type, encrypt per subject beside the log, erase by destroying a key | proposed |
+| [015](./015-fold-checkpoint.md) | Fold to a per-tenant checkpoint in globalSeq order (exactly once); a rebuild becomes visible atomically | accepted |
+| [016](./016-definition-revisions.md) | Definitions are shared by every tenant; a view records its definition's revision and is rebuilt when stale; pinned tokens cannot change definitions | accepted |
+| [017](./017-event-id-idempotency.md) | A client-supplied event id is an idempotency key: an exact retry returns the original result, any other reuse is `duplicate_event` | accepted |
+| [018](./018-exact-numbers.md) | A payload's numbers are kept as sent (log, fold, keys, filters); no float64 on the way | accepted |
+| [019](./019-logs-and-metrics.md) | Leveled structured logs, `X-Request-Id`, `GET /metrics`; OpenTelemetry's names, no SDK | accepted |
 
 Standing context (decided earlier, reaffirmed): **instance-per-app deployment —
 no shared central foldbase.** Each app runs its own instance as a private

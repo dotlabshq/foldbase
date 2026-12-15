@@ -21,6 +21,16 @@ info:
     their generic query surface: **the log, the log's views, and the way to
     query them.**
 
+    Every route that reads a body answers `413 body_too_large` when the body
+    is over its limit (see the `BodyTooLarge` response). The server stops
+    reading a request whose headers take more than 10 s or whose body takes
+    more than 30 s, and on SIGTERM it ends event streams and finishes the
+    requests in flight before it exits.
+
+    Every response carries `X-Request-Id`: the request's own when it sent one
+    matching `^[A-Za-z0-9._-]{8,128}$`, a new one otherwise. A W3C
+    `traceparent` request header is written on the log lines of its request.
+
     Deployment model: **no shared central instance.** Every app deploys its own
     foldbase as a private sibling in its bundle. The platform's own instance
     serves the platform only.
@@ -119,6 +129,27 @@ paths:
                     type: array
                     items: { type: string }
 
+  /metrics:
+    get:
+      operationId: metrics
+      tags: [meta]
+      security: []
+      summary: Counters and request durations, in the Prometheus text format.
+      description: |
+        Open, like `/healthz`: counts and durations by route, no tenant and no
+        data. `http_server_request_duration_seconds` (histogram; labels
+        `http_request_method`, `http_route`, `http_response_status_code`),
+        `foldbase_events_appended_total`, `foldbase_append_replays_total`,
+        `foldbase_append_conflicts_total{kind}`, `foldbase_fold_failures_total`,
+        `foldbase_fold_skipped_events_total`, `foldbase_rebuilds_total`,
+        `foldbase_sse_subscribers`. Counters start at zero on every boot.
+      responses:
+        "200":
+          description: The metrics.
+          content:
+            text/plain:
+              schema: { type: string }
+
   /v1/streams/{streamId}:
     parameters:
       - $ref: "#/components/parameters/StreamId"
@@ -131,13 +162,30 @@ paths:
       summary: Append events to a stream (optimistic concurrency).
       description: |
         **Log first, always.** The append commits before the read-model fold
-        runs; a fold failure never fails the append — the response's
-        `projected: false` signals a stale projection, repaired by
-        `POST /admin/rebuild`.
+        runs; a fold failure never fails the append. The fold catches the
+        tenant's views up to the log head in globalSeq order (ADR-015), so it
+        also folds anything an earlier fold missed. The response's
+        `projected: false` means an event of this append was not folded: a
+        rule could not be applied to it (fix the definition, then
+        `POST /admin/rebuild`), or the fold failed on an outage (the next
+        append folds it).
 
         `expectedVersion` is the version the caller believes the stream is at
-        (0 for a new stream). On mismatch → 409 with the actual version:
-        re-read, rebase, retry.
+        (0 for a new stream). On mismatch → 409 `concurrency_conflict` with the
+        actual version: re-read, rebase, retry.
+
+        **A client-supplied event `id` is an idempotency key.** When every
+        event of the request carries an id and all of them are already stored
+        in this tenant, on this stream, at the positions this request asks
+        for, with the same type, actor and payload, the request is a retry of
+        an append that landed: the answer is 200 with the stored events, the
+        version that append produced and `replayed: true`. Nothing is written.
+        This is decided before `expectedVersion` is checked, so a retry is
+        safe after the stream has moved on. Any other use of an id that exists
+        (another payload, stream, position or tenant; a batch where only some
+        ids exist; one id twice in a request) → 409 `duplicate_event`. Ids are
+        unique across tenants. After a timeout, send the same request again
+        with the same ids.
 
         Requires a **service token** (user tokens are query-only in v1).
         The service stamps the verified token subject into each stored event's
@@ -160,11 +208,18 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
         "409":
-          description: Optimistic-concurrency conflict.
+          description: >
+            `concurrency_conflict`: the stream is not at `expectedVersion`.
+            `duplicate_event`: a supplied event id already exists and this
+            request is not a retry of the append that wrote it.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ConcurrencyConflict" }
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/ConcurrencyConflict" }
+                  - { $ref: "#/components/schemas/DuplicateEvent" }
     get:
       operationId: readStream
       tags: [streams]
@@ -367,9 +422,19 @@ paths:
       description: |
         Definitions are DATA authored by the owning app and pushed on ITS boot,
         like migrations. Registration creates/evolves the `read_<name>` table
-        (additive ALTER only) and always ends with a rebuild for the calling
-        tenant — "events first, definition later" is safe; ordering never
-        matters.
+        (additive ALTER only). "Events first, definition later" is safe;
+        ordering never matters.
+
+        A definition is shared by every tenant (ADR-016). When it is new or
+        changed, the calling tenant's view is rebuilt before this returns
+        (`rebuiltFrom`, `skipped`), and every other tenant's in the background,
+        at the latest before a query reads it. The same definition registered
+        again changes nothing: `rebuiltFrom` is 0. A rebuild becomes visible
+        atomically: a query sees the old view or the new one, never a partial
+        one.
+
+        A service token pinned to one tenant (`org_id`) gets 403 here, on
+        `PUT /v1/policies` and on `POST /admin/reload`.
       requestBody:
         required: true
         content:
@@ -574,6 +639,20 @@ components:
       schema: { type: string }
 
   responses:
+    BodyTooLarge:
+      description: >
+        The request body is larger than this server accepts: MAX_BODY_BYTES
+        (default 8 MiB) for an append, 1 MiB for every other body. The body is
+        not read past the limit and nothing is written.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, limit]
+            properties:
+              error: { type: string, const: body_too_large }
+              limit: { type: integer, description: The limit in bytes. }
+              message: { type: string }
     BadRequest:
       description: Malformed body, unknown/forbidden column, invalid operator, or missing tenant.
       content:
@@ -627,6 +706,18 @@ components:
           minimum: 0
           description: The stream's actual current version — re-read from here and retry.
 
+    DuplicateEvent:
+      type: object
+      required: [error, id]
+      properties:
+        error: { type: string, const: duplicate_event }
+        id:
+          type: string
+          description: >
+            The first id of the request that already exists. Nothing is said
+            about the event that holds it: it may belong to another tenant.
+        message: { type: string }
+
     NewEvent:
       type: object
       description: The intent to record a fact. The store assigns id/version/globalSeq/recordedAt.
@@ -645,6 +736,14 @@ components:
           type: object
           additionalProperties: true
           default: {}
+          description: >
+            Stored and returned with every number as it was sent (ADR-018): an
+            integer past 2^53 is not rounded. When a rule sets a number into a
+            column it is bound by the column's type: exact in `integer` (a
+            whole number an int64 cannot hold fails the fold for that event),
+            a double in `real`, the literal text in `text`. A JavaScript
+            client rounds such numbers itself (JSON.parse / JSON.stringify);
+            send ids that large as strings from JavaScript.
         causationId:
           type: string
           description: The command/event id that directly caused this one.
@@ -713,11 +812,19 @@ components:
           type: integer
           minimum: 0
           description: The stream version after this append.
+        replayed:
+          type: boolean
+          description: >
+            Present and true when nothing was written: the request was a retry
+            of an append that had landed (same client-supplied ids, same
+            events). `events` and `version` are that append's.
         projected:
           type: boolean
           description: >
-            Whether the read-model fold landed. false = the events are durable
-            but at least one projection is stale; POST /admin/rebuild repairs.
+            Whether this append's events were folded. false = the events are
+            durable but at least one of them is not in a view yet: a rule could
+            not be applied (POST /admin/rebuild after fixing the definition),
+            or the fold failed and the next append's fold will include it.
 
     WhereOps:
       type: object
@@ -824,13 +931,13 @@ components:
             payload-path grammar as an inc value: "$." followed by one or more
             non-empty dot-separated segments.
 
-            The resolved value must be a non-empty string, or a whole number
-            with magnitude strictly below 2^53 (rendered as text: 42, never
-            42.0). Everything else fails the fold: null, an absent path, an
-            empty string, a fraction, a number at or past 2^53, and any object
-            or array. Inside that domain a numeric key is its IEEE-754 double
-            value, so `1` and `1.0` are one identity; an id needing more
-            fidelity than a double belongs in a string.
+            The resolved value must be a non-empty string or a whole number
+            (rendered as text: 42, never 42.0). An integer literal is its
+            digits at any size, so two ids past 2^53 are two rows (ADR-018).
+            Everything else fails the fold: null, an absent path, an empty
+            string, a fraction, and any object or array. `1`, `1.0` and `1e0`
+            are one identity; a whole number written with a fraction or an
+            exponent is refused at or past 2^53.
         set:
           type: object
           propertyNames: { pattern: "^[a-z][a-z0-9_]*$" }
@@ -867,7 +974,11 @@ components:
         name: { $ref: "#/components/schemas/Identifier" }
         table:
           $ref: "#/components/schemas/Identifier"
-          description: Physical table; defaults to read_<name>.
+          description: >
+            Physical table; defaults to read_<name>. Refused (400) when it
+            names the log (`events`), a database system table (`sqlite_*`,
+            `pg_*`, `libsql_*`, `information_schema`), or the table of another
+            projection: a rebuild deletes the tenant's rows from this table.
         columns:
           type: object
           propertyNames: { pattern: "^[a-z][a-z0-9_]*$" }
