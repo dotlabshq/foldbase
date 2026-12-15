@@ -178,7 +178,7 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 		return
 	}
 	var body appendBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := store.DecodeExact(r.Body, &body); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "invalid_append", "message": "body must be a JSON object"})
 		return
 	}
@@ -419,7 +419,7 @@ func (a *App) readAll(w http.ResponseWriter, r *http.Request, res *auth.Resolved
 
 func (a *App) query(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
 	var body map[string]any
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = store.DecodeExact(r.Body, &body) // numbers in filters stay exact
 	if body == nil {
 		body = map[string]any{}
 	}

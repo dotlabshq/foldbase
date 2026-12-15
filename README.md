@@ -108,14 +108,12 @@ and one stream can write several rows. A key that does not resolve fails the
 fold: there is no safe default, because falling back to the stream id would put
 two kinds of identity in one table.
 
-A key must resolve to a **non-empty string**, or a **whole number below 2^53**
-(written as text: `42`, never `42.0`). Everything else fails the fold — `null`,
-an absent path, `""`, a fraction, a number at or past 2^53, an object, an array.
-The 2^53 bound is not arbitrary: a payload's numbers arrive as float64, and past
-that an integer is no longer the one that was sent, so two ids would quietly
-become one row. Inside the bound a numeric key is its double value, so `1` and
-`1.0` are the same identity; an id needing more fidelity than a double belongs
-in a string. Within a projection every rule carries a key
+A key must resolve to a **non-empty string**, or a **whole number** (written
+as text: `42`, never `42.0`). Everything else fails the fold — `null`, an
+absent path, `""`, a fraction, an object, an array. A payload's numbers are
+kept as they were sent (ADR-018), so an integer id past 2^53 is its own row;
+`1` and `1.0` are the same identity. From JavaScript, send ids that large as
+strings: `JSON.stringify` rounds them before they leave. Within a projection every rule carries a key
 or none does — mixing them is rejected when the definition is registered.
 
 **Append events** (optimistic concurrency: `expectedVersion` starts at 0):

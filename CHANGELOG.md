@@ -73,8 +73,21 @@ and a token pinned to one tenant can no longer change definitions.
   tenant). `concurrency_conflict` means only that the stream moved. Ids stay
   unique across tenants. Appends without ids are unchanged (ADR-017). TS
   client: `AppendResult.replayed`.
-- Conformance: 18 new checks (definitions across tenants, pinned tokens,
-  reserved tables, idempotent append), 126 in all.
+- **Numbers are kept as they were sent** (#10, ADR-018). Every JSON number in
+  an append was decoded into a float64, so an integer past 2^53
+  (`9007199254740993`) was stored as its neighbour (`…992`): in the views,
+  and, unlike the issue assumed, **in the log itself**, the append response
+  and metadata. Now the log stores and returns the digits it received; an
+  `integer` column, an `inc` total, a numeric `key` and a query filter all use
+  the exact integer. **Events stored before this release are not repaired and
+  cannot be identified.** Two visible changes: a number set into a `text`
+  column is its literal (`"42"`; SQLite and sqld used to write `"42.0"`),
+  applied to existing rows by the upgrade's rebuild; and a whole number too
+  large for an `integer` column is no longer stored rounded, the event is
+  skipped (`projected: false`). JavaScript clients still round such numbers
+  themselves: send them as strings.
+- Conformance: 23 new checks (definitions across tenants, pinned tokens,
+  reserved tables, idempotent append, exact numbers), 131 in all.
 
 ## 0.6.1
 

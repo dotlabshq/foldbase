@@ -299,6 +299,23 @@ async function suiteNone(call, c) {
   const m2 = await call('POST', '/v1/query/members', { body: {}, headers: T3 })
   c.eq("none: changed definition reaches another tenant's view", m2.json?.rows?.map((r) => r.team), ['core'])
 
+  // numbers are kept as sent (#10, ADR-018): past 2^53 a float64 is another
+  // number. Everything here is raw text; JSON.parse would round it again.
+  const BIG = '9007199254740993'
+  await call('PUT', '/v1/projections', { headers: T, body: { name: 'bigs', columns: { n: 'integer', t: 'text', total: 'integer' },
+    on: { BigSeen: { op: 'upsert', key: '$.n', set: { n: '$.n', t: '$.n' }, inc: { total: '$.n' } } } } })
+  await call('PUT', '/v1/policies', { body: { name: 'bigs', role: '*' }, headers: T })
+  const bigApp = await call('POST', '/v1/streams/big1', { headers: T,
+    raw: `{"expectedVersion":0,"events":[{"type":"BigSeen","streamId":"big1","actor":"t","payload":{"n":${BIG}},"metadata":{"trace":${BIG}}},{"type":"BigSeen","streamId":"big1","actor":"t","payload":{"n":9007199254740992}}]}` })
+  c.ok('none: append answers with the number as sent', bigApp.status === 200 && bigApp.text.includes(`"n":${BIG}`) && bigApp.text.includes(`"trace":${BIG}`))
+  c.ok('none: the log keeps the number as sent', (await call('GET', '/v1/streams/big1', { headers: T })).text.includes(`"payload":{"n":${BIG}}`))
+  const bigRows = (await call('POST', '/v1/query/bigs', { headers: T, raw: `{"where":{"n":{"eq":${BIG}}}}` })).text
+  c.ok('none: integer column, text column and key hold it exactly', bigRows.includes(`"id":"${BIG}"`) && bigRows.includes(`"n":${BIG}`) && bigRows.includes(`"t":"${BIG}"`) && bigRows.includes(`"total":${BIG}`))
+  c.ok('none: a filter matches the exact number only', !bigRows.includes('9007199254740992'))
+  const bigSkip = await call('POST', '/v1/streams/big2', { headers: T,
+    raw: `{"expectedVersion":0,"events":[{"type":"BigSeen","streamId":"big2","actor":"t","payload":{"n":123456789012345678901234567890}}]}` })
+  c.ok('none: an integer the column cannot hold is skipped, not rounded', bigSkip.status === 200 && bigSkip.text.includes('"projected":false') && bigSkip.text.includes('"n":123456789012345678901234567890'))
+
   // a projection may not fold into the log or a system table: a rebuild
   // deletes the tenant's rows from its table
   const logBefore = (await call('GET', '/v1/events', { headers: T })).json?.length

@@ -80,7 +80,11 @@ func camelCase(s string) string {
 // resolveSet: a string starting with "$." is a payload path, else a literal.
 // The resolved value is coerced to something SQLite can bind: booleans → 0/1,
 // arrays/objects → JSON text (the server-side counterpart of jsonCol).
-func resolveSet(payload map[string]any, value any) any {
+//
+// A number is bound by the column's type (bindNumber): exact in an integer
+// column, as written in a text column. One an integer column cannot hold is a
+// FoldError, never a rounded value.
+func resolveSet(payload map[string]any, column, colType string, value any) (any, error) {
 	var resolved any
 	if s, ok := value.(string); ok && strings.HasPrefix(s, "$.") {
 		// A path that does not resolve writes NULL, as it always has: for a
@@ -89,19 +93,22 @@ func resolveSet(payload map[string]any, value any) any {
 	} else {
 		resolved = value
 	}
+	if n, ok := numberOf(resolved); ok {
+		return bindNumber(n, column, colType)
+	}
 	switch v := resolved.(type) {
 	case nil:
-		return nil
+		return nil, nil
 	case bool:
 		if v {
-			return 1
+			return 1, nil
 		}
-		return 0
-	case string, float64, int, int64:
-		return resolved
+		return 0, nil
+	case string:
+		return v, nil
 	default:
 		b, _ := json.Marshal(resolved)
-		return string(b)
+		return string(b), nil
 	}
 }
 
@@ -122,7 +129,10 @@ func resolveSet(payload map[string]any, value any) any {
 //
 // This is why inc is stricter than set: NULL announces itself to a reader,
 // a 0 in a total does not.
-func resolveInc(payload map[string]any, column string, value any) (float64, error) {
+//
+// A whole number is added as an integer, so a total in an integer column
+// stays exact past 2^53; anything else is added as a float64.
+func resolveInc(payload map[string]any, column string, value any) (any, error) {
 	resolved := value
 	if s, ok := value.(string); ok && strings.HasPrefix(s, "$.") {
 		v, found := payloadPath(payload, s)
@@ -134,16 +144,18 @@ func resolveInc(payload map[string]any, column string, value any) (float64, erro
 		}
 		resolved = v
 	}
-	switch n := resolved.(type) {
-	case float64:
-		return n, nil
-	case int:
-		return float64(n), nil
-	case int64:
-		return float64(n), nil
-	default:
+	n, ok := numberOf(resolved)
+	if !ok {
 		return 0, &FoldError{fmt.Sprintf("inc %q: the value (%T) is not a number", column, resolved)}
 	}
+	if i, exact, _ := wholeInt(n); exact {
+		return i, nil
+	}
+	f, err := strconv.ParseFloat(string(n), 64)
+	if err != nil || math.IsInf(f, 0) {
+		return 0, &FoldError{fmt.Sprintf("inc %q: %s is not a number that can be added", column, n)}
+	}
+	return f, nil
 }
 
 // resolveKey resolves the row's id. Without a key rule the row is the stream's,
@@ -169,39 +181,39 @@ func resolveKey(rule OpRule, e EventLike) (string, error) {
 			return "", &FoldError{fmt.Sprintf("key %s: an empty string is not an identity", rule.Key)}
 		}
 		return k, nil
-	// id is TEXT, so a numeric key is rendered as text — 42, not 42.000000.
-	//
-	// A payload arrives through json.Unmarshal into map[string]any, so every
-	// JSON number is a float64, and the accepted domain is bounded by what that
-	// can carry faithfully: a whole number of magnitude below 2^53.
-	//
-	// Fractional, because an identity is not a fraction and allowing one raises
-	// which spelling of a fraction is which row. At or past 2^53, because an
-	// integer is no longer the number the client sent — 9007199254740993
-	// arrives as ...992 — so two distinct ids would quietly become one row,
-	// the single thing this rule exists to prevent.
-	//
-	// Inside that domain a key is its double value, so `1` and `1.0` are one
-	// identity on purpose. Telling apart two literals that denote the same
-	// double would mean carrying the original JSON text through ingestion and
-	// reload; a client could not hold up its end of that anyway, since
-	// JavaScript's own JSON.parse conflates them too. An id needing more
-	// fidelity than a double belongs in a string.
-	case float64:
-		if k != math.Trunc(k) {
-			return "", &FoldError{fmt.Sprintf(
-				"key %s: the number is not a whole number — an identity is a string or an integer", rule.Key)}
+	}
+	// id is TEXT, so a numeric key is rendered as text. An integer literal is
+	// its digits, whatever its size: the payload keeps the text the client
+	// wrote (ADR-018), so two ids past 2^53 are two rows. A fraction is not an
+	// identity. A whole number spelled with a fraction or an exponent (`1.0`,
+	// `1e3`) is the integer it denotes, so `1` and `1.0` are one row on
+	// purpose; past 2^53 that spelling is refused, because it only reaches us
+	// through a float64.
+	// A float64 here did not come from a payload (those keep their text); past
+	// 2^53 it has already lost the number it stood for.
+	if f, ok := v.(float64); ok && math.Abs(f) >= 1<<53 {
+		return "", &FoldError{fmt.Sprintf(
+			"key %s: the number is at or past the range where a float64 is an exact integer", rule.Key)}
+	}
+	if n, ok := numberOf(v); ok {
+		if integerLiteral.MatchString(string(n)) {
+			if i, err := strconv.ParseInt(string(n), 10, 64); err == nil {
+				return strconv.FormatInt(i, 10), nil
+			}
+			return string(n), nil
 		}
-		if math.Abs(k) >= 1<<53 {
-			return "", &FoldError{fmt.Sprintf(
-				"key %s: the number is at or past the range where a JSON number is an exact integer — send the id as a string",
-				rule.Key)}
+		i, exact, tooBig := wholeInt(n)
+		if exact {
+			return strconv.FormatInt(i, 10), nil
 		}
-		return strconv.FormatFloat(k, 'f', -1, 64), nil
-	case int:
-		return strconv.Itoa(k), nil
-	case int64:
-		return strconv.FormatInt(k, 10), nil
+		if tooBig {
+			return "", &FoldError{fmt.Sprintf(
+				"key %s: write an id this large as plain digits or as a string, not with a fraction or an exponent", rule.Key)}
+		}
+		return "", &FoldError{fmt.Sprintf(
+			"key %s: the number is not a whole number — an identity is a string or an integer", rule.Key)}
+	}
+	switch v.(type) {
 	default:
 		return "", &FoldError{fmt.Sprintf("key %s: the value (%T) is not a scalar identity", rule.Key, v)}
 	}
@@ -243,7 +255,11 @@ func applyTo(db SQLDB, def *ProjectionDef, e EventLike) error {
 
 	args := []any{e.Tenant, id}
 	for _, c := range setCols {
-		args = append(args, resolveSet(e.Payload, rule.Set[c]))
+		v, err := resolveSet(e.Payload, c, def.Columns[c], rule.Set[c])
+		if err != nil {
+			return err
+		}
+		args = append(args, v)
 	}
 	// Resolve every inc before touching the database: a rule that cannot be
 	// resolved must leave no row behind, not a half-applied one.

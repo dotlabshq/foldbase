@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -40,6 +41,16 @@ func ValidID(s string) bool {
 // upgrades a pre-stream_type database in place. Harmless (and error-ignored) on
 // fresh databases and on both dialects — plain ALTER ADD COLUMN.
 const MigrateSQL = `ALTER TABLE events ADD COLUMN stream_type TEXT NOT NULL DEFAULT ''`
+
+// DecodeExact decodes JSON keeping every number as the text it was written
+// with (json.Number). A payload goes through this on the way in and on the
+// way back out of the log, so the log holds the number the client sent: as a
+// float64 an integer past 2^53 is another number (#10, ADR-018).
+func DecodeExact(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
+	dec.UseNumber()
+	return dec.Decode(v)
+}
 
 // NewEvent is the caller-supplied intent to record a fact.
 type NewEvent struct {
@@ -453,10 +464,10 @@ func scanEvents(rows *sql.Rows, err error) ([]StoredEvent, error) {
 			&payload, &caus, &corr, &meta, &e.RecordedAt); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(payload), &e.Payload); err != nil {
+		if err := DecodeExact(strings.NewReader(payload), &e.Payload); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(meta), &e.Metadata); err != nil {
+		if err := DecodeExact(strings.NewReader(meta), &e.Metadata); err != nil {
 			return nil, err
 		}
 		if caus.Valid {

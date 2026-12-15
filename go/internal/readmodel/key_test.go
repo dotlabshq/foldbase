@@ -229,10 +229,10 @@ func TestRebuildIsDeterministicWithPayloadKeys(t *testing.T) {
 	}
 }
 
-// A payload arrives through json.Unmarshal into map[string]any, so every JSON
-// number is a float64. Past 2^53 an integer is no longer the number the client
-// sent — two different ids round to the same float and would quietly become one
-// row. That is the one thing this whole rule exists to prevent.
+// A payload keeps its numbers as text (ADR-018), so this cannot happen through
+// the API any more (httpapi TestLargeKeysAndOutOfRangeIntegers). A caller that
+// still hands the projector a float64 gets the old guard: past 2^53 two
+// different ids round to the same float and would quietly become one row.
 func TestNumericKeyBeyondExactIntegerRangeFailsTheFold(t *testing.T) {
 	db, reg := setupKeyed(t)
 	decode := func(raw string) map[string]any {

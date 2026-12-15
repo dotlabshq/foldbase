@@ -690,6 +690,14 @@ components:
           type: object
           additionalProperties: true
           default: {}
+          description: >
+            Stored and returned with every number as it was sent (ADR-018): an
+            integer past 2^53 is not rounded. When a rule sets a number into a
+            column it is bound by the column's type: exact in `integer` (a
+            whole number an int64 cannot hold fails the fold for that event),
+            a double in `real`, the literal text in `text`. A JavaScript
+            client rounds such numbers itself (JSON.parse / JSON.stringify);
+            send ids that large as strings from JavaScript.
         causationId:
           type: string
           description: The command/event id that directly caused this one.
@@ -877,13 +885,13 @@ components:
             payload-path grammar as an inc value: "$." followed by one or more
             non-empty dot-separated segments.
 
-            The resolved value must be a non-empty string, or a whole number
-            with magnitude strictly below 2^53 (rendered as text: 42, never
-            42.0). Everything else fails the fold: null, an absent path, an
-            empty string, a fraction, a number at or past 2^53, and any object
-            or array. Inside that domain a numeric key is its IEEE-754 double
-            value, so `1` and `1.0` are one identity; an id needing more
-            fidelity than a double belongs in a string.
+            The resolved value must be a non-empty string or a whole number
+            (rendered as text: 42, never 42.0). An integer literal is its
+            digits at any size, so two ids past 2^53 are two rows (ADR-018).
+            Everything else fails the fold: null, an absent path, an empty
+            string, a fraction, and any object or array. `1`, `1.0` and `1e0`
+            are one identity; a whole number written with a fraction or an
+            exponent is refused at or past 2^53.
         set:
           type: object
           propertyNames: { pattern: "^[a-z][a-z0-9_]*$" }
