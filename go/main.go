@@ -8,7 +8,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -28,19 +27,25 @@ import (
 	"github.com/dotlabshq/foldbase/internal/flectdb"
 	"github.com/dotlabshq/foldbase/internal/fold"
 	"github.com/dotlabshq/foldbase/internal/httpapi"
+	"github.com/dotlabshq/foldbase/internal/obs"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
 )
 
 func main() {
+	// Logging first, so every later line has a level and a shape (LOG_LEVEL:
+	// error|warn|info|debug, LOG_FORMAT: text|json; see internal/obs).
+	if note := obs.Setup(os.Stderr, os.Getenv("LOG_LEVEL"), os.Getenv("LOG_FORMAT")); note != "" {
+		obs.Warnf("%s", note)
+	}
 	// Fail closed on auth misconfiguration BEFORE opening a database (ADR-002).
 	if err := auth.AssertConfig(); err != nil {
-		log.Fatalf("[foldbase] boot refused: %v", err)
+		obs.Fatalf("boot refused: %v", err)
 	}
 
 	conn, label, err := openDB()
 	if err != nil {
-		log.Fatalf("[foldbase] database: %v", err)
+		obs.Fatalf("database: %v", err)
 	}
 	defer conn.Close()
 
@@ -51,23 +56,23 @@ func main() {
 			continue
 		}
 		if _, err := conn.Exec(stmt); err != nil {
-			log.Fatalf("[foldbase] schema: %v", err)
+			obs.Fatalf("schema: %v", err)
 		}
 	}
 	// In-place upgrade for pre-stream_type databases. "The column is already
 	// there" is the normal answer; anything else means appends would fail
 	// later, so it fails the boot instead.
 	if _, err := conn.Exec(store.MigrateSQL); err != nil && !dialect.IsDuplicateColumn(err) {
-		log.Fatalf("[foldbase] schema migration (events.stream_type): %v", err)
+		obs.Fatalf("schema migration (events.stream_type): %v", err)
 	}
 
 	st := store.New(conn)
 	reg := readmodel.NewRegistry(conn, conn.D)
 	if err := reg.Init(); err != nil {
-		log.Fatalf("[foldbase] registry: %v", err)
+		obs.Fatalf("registry: %v", err)
 	}
 	if err := fold.Init(conn); err != nil {
-		log.Fatalf("[foldbase] %v", err)
+		obs.Fatalf("%v", err)
 	}
 
 	app := httpapi.New(st, reg, conn)
@@ -81,29 +86,29 @@ func main() {
 	for _, d := range reg.ListProjections() {
 		names = append(names, d.Name)
 	}
-	log.Printf("[foldbase] Listening on port %s", port)
-	log.Printf("[foldbase] Auth mode: %s (tokens: %s)", auth.CurrentMode(), auth.TokenKinds())
+	obs.Infof("Listening on port %s", port)
+	obs.Infof("Auth mode: %s (tokens: %s)", auth.CurrentMode(), auth.TokenKinds())
 	if w := auth.DeprecationWarning(); w != "" {
-		log.Printf("[foldbase] %s", w)
+		obs.Warnf("%s", w)
 	}
-	log.Printf("[foldbase] Database: %s (%s)", label, conn.D)
-	log.Printf("[foldbase] Projections: %s", strings.Join(names, ", "))
+	obs.Infof("Database: %s (%s)", label, conn.D)
+	obs.Infof("Projections: %s", strings.Join(names, ", "))
 
-	log.Printf("[foldbase] Limits: append body %d bytes, write timeout %s, shutdown grace %s",
+	obs.Infof("Limits: append body %d bytes, write timeout %s, shutdown grace %s",
 		app.MaxBody(), cfg.writeTimeout, cfg.shutdownTimeout)
 
 	ln, err := net.Listen("tcp", ":"+port)
 	if err != nil {
-		log.Fatalf("[foldbase] serve: %v", err)
+		obs.Fatalf("serve: %v", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	if err := serve(ctx, ln, app, app.Drain, cfg); err != nil {
-		log.Printf("[foldbase] serve: %v", err)
+		obs.Errorf("serve: %v", err)
 		conn.Close()
 		os.Exit(1)
 	}
-	log.Printf("[foldbase] stopped")
+	obs.Infof("stopped")
 }
 
 // serveConfig holds the server's time limits. A zero duration means none.
@@ -158,7 +163,7 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler, drain func(), c
 		return err
 	case <-ctx.Done():
 	}
-	log.Printf("[foldbase] shutting down (up to %s for requests in flight)", cfg.shutdownTimeout)
+	obs.Infof("shutting down (up to %s for requests in flight)", cfg.shutdownTimeout)
 	drain()
 	sctx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
 	defer cancel()

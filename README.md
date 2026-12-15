@@ -318,6 +318,8 @@ and the server warns at boot. Rename it to `FOLDBASE_JWT_SECRET`; the bare
 | `MAX_BODY_BYTES` | largest append body, in bytes (default 8388608 = 8 MiB); over it → `413 body_too_large`. Every other body is capped at 1 MiB |
 | `HTTP_WRITE_TIMEOUT` | seconds a response may take (default 60; 0 = no limit). Not applied to `/v1/subscribe` or to calls that rebuild before answering |
 | `SHUTDOWN_TIMEOUT` | seconds a SIGTERM waits for requests in flight (default 8, under docker's 10 s stop grace) |
+| `LOG_LEVEL` | `error` \| `warn` \| `info` (default) \| `debug`; each includes the ones before it, and `debug` adds one line per request (ADR-019) |
+| `LOG_FORMAT` | `text` (logfmt, default) \| `json`. Lines go to stderr, times in UTC |
 | `DB_URL` | `postgres://…` \| `libsql://…` / `http://sqld:8080` \| `flect://<binding>` \| `:memory:` \| `file:<path>` (default `:memory:`) |
 | `FLECT_BROKER_URL`, `FLECT_TOKEN` | set by Flect in the container; a `flect://` DB_URL resolves its binding with them (ADR-013) |
 | `FOLDBASE_AUTH` | `none` \| `service-jwt` \| `user-jwt` |
@@ -327,6 +329,28 @@ and the server warns at boot. Rename it to `FOLDBASE_JWT_SECRET`; the bare
 | `FOLDBASE_JWT_AUDIENCE` | expected `aud` of JWKS tokens (default `foldbase`) |
 | `FOLDBASE_REQUIRE_JWKS` | `1` refuses HS256 tokens; needs `FOLDBASE_JWKS_URI` or the server refuses to boot |
 | `FOLDBASE_ADMIN_TOKEN` | optional control-plane gate in `none` mode |
+
+## Logs and metrics
+
+Logs are structured lines on stderr with a level (`LOG_LEVEL`, `LOG_FORMAT`).
+At the default `info` you get boot, shutdown, warnings and failures; requests
+are not logged. `LOG_LEVEL=debug` adds one line per request:
+
+```
+time=2026-12-15T01:25:10.948Z level=DEBUG msg=request request_id=01a2774d-b4a4-76ce-8c3e-566519f8372b http.request.method=POST http.route=/v1/streams/{streamId} http.response.status_code=409 http.response.body.size=44 duration_ms=0.385 tenant=acme error.type=concurrency_conflict
+```
+
+The line holds the route's pattern, never the path, the query string, a token
+or a body. Every response carries `X-Request-Id`: yours when you send one
+(8–128 of `A-Z a-z 0-9 . _ -`), a new one otherwise; error lines carry it too.
+A W3C `traceparent` header adds `trace_id` and `parent_span_id` to the lines.
+
+`GET /metrics` answers in the Prometheus text format: request durations by
+route and status (`http_server_request_duration_seconds`), appended events,
+replays, conflicts by kind, fold failures, skipped events, rebuilds and open
+event streams (`foldbase_*`). No metric carries a tenant. The endpoint needs no
+token, like `/healthz`: keep foldbase off public routes, or block `/metrics`
+at the gateway that exposes it. Counters start at zero on every boot.
 
 ## Reading history written before a rename
 

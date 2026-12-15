@@ -100,8 +100,21 @@ and a token pinned to one tenant can no longer change definitions.
 - **A failed boot migration fails the boot.** The `events.stream_type`
   migration ignored every error; it now ignores only "the column already
   exists".
-- Conformance: 26 new checks (definitions across tenants, pinned tokens,
-  reserved tables, idempotent append, exact numbers, body limits), 134 in all.
+- **Logs have levels, and there are metrics** (#19, ADR-019). Log lines are
+  structured (`time`, `level`, `msg`, attributes) on stderr: `LOG_LEVEL` is
+  `error`, `warn`, `info` (default) or `debug`, `LOG_FORMAT` is `text`
+  (default) or `json`. At the default the same messages are written as before,
+  **without the `[foldbase] ` prefix** and with a time and a level in front:
+  change anything that matches the old prefix. `debug` adds one line per
+  request (route pattern, status, duration, tenant; never a path, a token or a
+  body). Every response carries `X-Request-Id` (the caller's when valid, a new
+  one otherwise) and a W3C `traceparent` is written on the request's lines.
+  New `GET /metrics` (Prometheus text, no token, no tenant labels): request
+  durations by route and status, appended events, replays, conflicts, fold
+  failures, skipped events, rebuilds, open event streams.
+- Conformance: 35 new checks (definitions across tenants, pinned tokens,
+  reserved tables, idempotent append, exact numbers, body limits, request ids,
+  metrics), 143 in all.
 
 ## 0.6.1
 

@@ -4,12 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dotlabshq/foldbase/internal/obs"
 )
 
 // FoldError is a rule that cannot be applied to a given event — a path the
@@ -381,7 +382,7 @@ func RebuildProjection(db SQLDB, reg *Registry, name, tenant string, events []Ev
 			var fe *FoldError
 			if errors.As(err, &fe) {
 				skipped++
-				log.Printf("[foldbase] rebuild %s: skipping %s on %s: %v", name, e.Type, e.StreamID, err)
+				obs.Warnf("rebuild %s: skipping %s on %s: %v", name, e.Type, e.StreamID, err)
 				continue
 			}
 			return skipped, fmt.Errorf("projection %s: %w", name, err)

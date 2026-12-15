@@ -24,11 +24,12 @@ polyglot.
 |---|---|
 | `openapi.yaml` | The v1 contract. Every impl + client targets it. |
 | `docs/adr/` | Decisions 001–013 (contract-first, auth, planes, tenant scoping, no-bypass, Go/no-ORM, clients, stream_type, realtime, postgres, TS retirement, libsql, Flect binding). |
-| `conformance/` | `run.mjs` (134 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
+| `conformance/` | `run.mjs` (143 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
 | `go/` | The sole backend (ADR-011) — one static, CGO-free binary, `database/sql`, no ORM (ADR-006). Internals below. |
 | `go/internal/{store,readmodel}` | Event-log repo + the mode-A rules/query engine. |
 | `go/internal/dialect` | The thin storage adapter — SQLite / libsql / PostgreSQL: placeholder rewrite, type map, DDL, introspection (ADR-010/012). |
 | `go/internal/bus` | In-process pub/sub for realtime SSE fan-out (ADR-009). |
+| `go/internal/obs` | Leveled structured logs and the counters behind `GET /metrics`; standard library only (ADR-019). |
 | `go/internal/{auth,jwt,jwks,httpapi}` | Trust boundary, HS256 + ES256 verify, JWKS cache, HTTP surface. |
 | `clients/ts` | TS client SDK — HTTP + typed authoring (event schemas drive columns). Zod only. |
 | `clients/python` | Python client SDK — stdlib-only core; optional pydantic authoring extra. |
@@ -42,6 +43,8 @@ polyglot.
 | `MAX_BODY_BYTES` | largest append body, in bytes (default 8388608 = 8 MiB); over it → `413 body_too_large`. Every other body is capped at 1 MiB |
 | `HTTP_WRITE_TIMEOUT` | seconds a response may take (default 60; 0 = no limit). Not applied to `/v1/subscribe` or to calls that rebuild before answering |
 | `SHUTDOWN_TIMEOUT` | seconds a SIGTERM waits for requests in flight (default 8, under docker's 10 s stop grace) |
+| `LOG_LEVEL` | `error` \| `warn` \| `info` (default) \| `debug`; each includes the ones before it, and `debug` adds one line per request (ADR-019) |
+| `LOG_FORMAT` | `text` (logfmt, default) \| `json`. Lines go to stderr, times in UTC |
 | `DB_URL` | `postgres://…` (pgx) · `libsql://…` / `http(s)://` / `ws(s)://` (Turso/sqld) · `flect://<binding>` (a Flect database binding, ADR-013) · `:memory:` / `file:…` (embedded SQLite) |
 | `FOLDBASE_AUTH` | `none` \| `service-jwt` \| `user-jwt` (ADR-002) |
 | `FOLDBASE_JWT_SECRET` | HS256 realm secret (a secured mode needs it or `FOLDBASE_JWKS_URI`); a bare `JWT_SECRET` is a deprecated fallback |
@@ -58,19 +61,20 @@ polyglot.
 - **Query (data):** `POST /v1/query/:name` — deny-by-default, policy-scoped
 - **Definitions (control):** `PUT /v1/projections`, `PUT /v1/policies`
 - **Admin (control):** `POST /admin/reload`, `POST /admin/rebuild`
+- **Meta (open):** `GET /healthz`, `GET /metrics` (Prometheus text; ADR-019)
 
 ## Run it
 
 ```bash
 just gate               # unit + conformance + realtime — the Spek oracle
-just conformance        # the 134 contract checks (embedded SQLite)
+just conformance        # the 143 contract checks (embedded SQLite)
 just conformance-pg     # the same checks against a real PostgreSQL
 just conformance-libsql # the same checks against a real Turso/sqld
 just test-all        # conformance + realtime + TS & Python client + subscribe smokes
 just dev-web         # taskboard demo UI → http://localhost:4000
 ```
 
-Current status: the Go backend greens **all 134 conformance checks** on embedded
+Current status: the Go backend greens **all 143 conformance checks** on embedded
 SQLite (0.6.0 added 21 checks about tokens), greened the first 105 of them on
 real PostgreSQL, and greened the 87 earlier checks on real Turso/sqld (not
 re-run for 0.6.0; the new checks are about tokens, not storage), plus the 13 realtime checks; both client SDKs

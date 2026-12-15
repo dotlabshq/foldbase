@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"regexp"
@@ -18,6 +18,7 @@ import (
 	"github.com/dotlabshq/foldbase/internal/bus"
 	"github.com/dotlabshq/foldbase/internal/dialect"
 	"github.com/dotlabshq/foldbase/internal/fold"
+	"github.com/dotlabshq/foldbase/internal/obs"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
 )
@@ -114,6 +115,7 @@ func New(st *store.Store, reg *readmodel.Registry, db *dialect.Conn) *App {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", a.health)
+	mux.HandleFunc("GET /metrics", a.metrics)
 	mux.HandleFunc("GET /v1/streams/{streamId}/version", a.withAuth(a.streamVersion))
 	mux.HandleFunc("POST /v1/streams/{streamId}", a.withAuth(a.append))
 	mux.HandleFunc("GET /v1/streams/{streamId}", a.withAuth(a.readStream))
@@ -126,13 +128,14 @@ func New(st *store.Store, reg *readmodel.Registry, db *dialect.Conn) *App {
 	mux.HandleFunc("POST /admin/reload", a.withAuth(a.adminReload))
 	mux.HandleFunc("POST /admin/rebuild", a.withAuth(a.adminRebuild))
 
-	a.mux = logging(mux)
+	a.mux = observe(mux)
 	return a
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	noteError(w, status, v)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -151,19 +154,20 @@ func (a *App) withAuth(h authedHandler) http.HandlerFunc {
 		if r.Pattern == "POST /v1/streams/{streamId}" {
 			limit = a.maxBody
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		r.Body = http.MaxBytesReader(under(w), r.Body, limit)
 		res, aerr := auth.Resolve(r)
 		if aerr != nil {
 			writeJSON(w, aerr.Status, map[string]any{"error": aerr.Message})
 			return
 		}
+		infoOf(r).tenant = res.Tenant
 		defer func() {
 			if rec := recover(); rec != nil {
 				text := toStr(rec)
 				if err, ok := rec.(error); ok {
 					text = dialect.LogText(err)
 				}
-				log.Printf("[foldbase] panic: %s: %s", describe(r, res), text)
+				slog.Error(fmt.Sprintf("panic: %s: %s", describe(r, res), text), infoOf(r).attrs()...)
 				writeInternal(w, toStr(rec))
 			}
 		}()
@@ -174,7 +178,7 @@ func (a *App) withAuth(h authedHandler) http.HandlerFunc {
 // fail answers 500 for an operation the database (or anything else) failed,
 // and logs which one. Payloads are never logged.
 func fail(w http.ResponseWriter, r *http.Request, res *auth.Resolved, op string, err error) {
-	log.Printf("[foldbase] %s failed: %s: %s", op, describe(r, res), dialect.LogText(err))
+	slog.Error(fmt.Sprintf("%s failed: %s: %s", op, describe(r, res), dialect.LogText(err)), infoOf(r).attrs()...)
 	writeInternal(w, err.Error())
 }
 
@@ -290,6 +294,7 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 	result, err := a.store.Append(res.Tenant, r.PathValue("streamId"), body.StreamType, *body.ExpectedVersion, body.Events)
 	if err != nil {
 		if ce, ok := err.(*store.ConcurrencyError); ok {
+			obs.AppendConflicts.Inc("concurrency")
 			writeJSON(w, 409, map[string]any{"error": "concurrency_conflict", "actual": ce.Actual})
 			return
 		}
@@ -298,11 +303,13 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 			return
 		}
 		if de, ok := err.(*store.DuplicateError); ok {
+			obs.AppendConflicts.Inc("duplicate")
 			writeJSON(w, 409, map[string]any{"error": "duplicate_event", "id": de.ID,
 				"message": "an event with this id already exists and this append is not a retry of the one that wrote it"})
 			return
 		}
 		if store.IsUniqueViolation(err) {
+			obs.AppendConflicts.Inc("concurrency")
 			actual, _ := a.store.StreamVersion(res.Tenant, r.PathValue("streamId"))
 			writeJSON(w, 409, map[string]any{"error": "concurrency_conflict", "actual": actual})
 			return
@@ -320,8 +327,9 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 	}
 	through, ferr := a.fold.CatchUp(res.Tenant)
 	if ferr != nil {
-		log.Printf("[foldbase] fold failed (the next append or a rebuild folds it): tenant=%q stream=%q: %s",
-			res.Tenant, r.PathValue("streamId"), dialect.LogText(ferr))
+		obs.FoldFailures.Inc()
+		slog.Error(fmt.Sprintf("fold failed (the next append or a rebuild folds it): tenant=%q stream=%q: %s",
+			res.Tenant, r.PathValue("streamId"), dialect.LogText(ferr)), infoOf(r).attrs()...)
 	}
 	projected := ferr == nil && a.fold.Folded(res.Tenant, through, seqs)
 	// Publish to live subscribers (SSE). The event is already durable; a slow
@@ -330,8 +338,10 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 	// were written.
 	out := map[string]any{"events": result.Events, "version": result.Version, "projected": projected}
 	if result.Replayed {
+		obs.AppendReplays.Inc()
 		out["replayed"] = true
 	} else {
+		obs.EventsAppended.Add(len(result.Events))
 		for _, e := range result.Events {
 			a.bus.Publish(res.Tenant, e)
 		}
@@ -393,6 +403,8 @@ func (a *App) subscribe(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 	// us; the cursor read after it skips whatever catch-up already sent.
 	id, ch, over := a.bus.Subscribe(res.Tenant)
 	defer a.bus.Unsubscribe(res.Tenant, id)
+	obs.SSESubscribers.Inc()
+	defer obs.SSESubscribers.Dec()
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -640,11 +652,4 @@ func mapReadModelErr(w http.ResponseWriter, r *http.Request, res *auth.Resolved,
 	default:
 		fail(w, r, res, op, err)
 	}
-}
-
-// logging is a minimal request logger (hono/logger equivalent).
-func logging(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r)
-	})
 }

@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,6 +31,8 @@ import (
 	"time"
 
 	"github.com/tursodatabase/libsql-client-go/libsql"
+
+	"github.com/dotlabshq/foldbase/internal/obs"
 )
 
 // Binding returns the binding name a flect:// DB_URL names.
@@ -206,7 +207,7 @@ func (c *connector) current(ctx context.Context) (*manifest, error) {
 		return m, nil
 	}
 	if c.m != nil && c.m.ExpiresAt.After(now) {
-		log.Printf("[foldbase] renewing binding %q failed, keeping credentials valid until %s: %v",
+		obs.Warnf("renewing binding %q failed, keeping credentials valid until %s: %v",
 			c.binding, c.m.ExpiresAt.Format(time.RFC3339), err)
 		return c.m, nil
 	}
@@ -249,7 +250,7 @@ func Open(ctx context.Context, binding string, cfg Config) (*sql.DB, error) {
 		if !retryable(err) || attempt >= cfg.Attempts {
 			return nil, fmt.Errorf("resolve binding %q: %w", binding, err)
 		}
-		log.Printf("[foldbase] resolve binding %q (attempt %d/%d): %v", binding, attempt, cfg.Attempts, err)
+		obs.Warnf("resolve binding %q (attempt %d/%d): %v", binding, attempt, cfg.Attempts, err)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()

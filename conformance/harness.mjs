@@ -148,7 +148,7 @@ export function client(base) {
     } catch {
       json = undefined
     }
-    return { status: res.status, json, text }
+    return { status: res.status, json, text, headers: res.headers }
   }
 }
 

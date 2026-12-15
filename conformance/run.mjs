@@ -344,12 +344,33 @@ async function suiteNone(call, c) {
   // event id is a UUIDv7 — version nibble (first char of the 3rd group) is '7'
   const eid = hist.json?.[0]?.id ?? ''
   c.ok('none: event id is uuidv7', /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(eid), `id=${eid}`)
+
+  // every answer names its request: the caller's X-Request-Id, or a new one
+  const kept = await call('GET', '/v1/streams/a1/version', { headers: { ...T, 'X-Request-Id': 'conf-req-0001' } })
+  c.eq('none: X-Request-Id is echoed', kept.headers.get('x-request-id'), 'conf-req-0001')
+  const minted = await call('GET', '/v1/streams/a1/version', { headers: { ...T, 'X-Request-Id': 'not an id' } })
+  const mid = minted.headers.get('x-request-id') ?? ''
+  c.ok('none: a missing or malformed X-Request-Id is replaced', /^[A-Za-z0-9._-]{8,128}$/.test(mid), `id=${mid}`)
+
+  // /metrics: Prometheus text, counts by route, never a tenant
+  const m = await call('GET', '/metrics')
+  c.status('none: GET /metrics', m, 200)
+  c.ok('none: /metrics is Prometheus text', (m.headers.get('content-type') ?? '').startsWith('text/plain'), m.headers.get('content-type'))
+  const appended = Number(/^foldbase_events_appended_total (\S+)$/m.exec(m.text)?.[1])
+  c.ok('none: /metrics counts appended events', appended >= 1, `foldbase_events_appended_total=${appended}`)
+  c.ok('none: /metrics counts requests by route',
+    /^http_server_request_duration_seconds_count\{http_request_method="POST",http_route="\/v1\/streams\/\{streamId\}",http_response_status_code="200"\} [1-9]/m.test(m.text))
+  c.ok('none: /metrics names no tenant and no stream', !/tenant=|"t1"|\/streams\/a1/.test(m.text))
 }
 
 // ── SUITE 2: service-jwt mode (ADR-002/003/004) ──────────────────────────────
 async function suiteServiceJwt(call, c) {
   // no token → 401
   c.status('svc: no token 401', await call('GET', '/v1/events', { headers: { 'X-Tenant-ID': 'acme' } }), 401)
+  // /metrics is open like /healthz (no tenant, no data), and a refusal still names its request
+  c.status('svc: /metrics needs no token', await call('GET', '/metrics'), 200)
+  const refused = await call('GET', '/v1/events', { headers: { 'X-Tenant-ID': 'acme', 'X-Request-Id': 'conf-req-0002' } })
+  c.eq('svc: a 401 echoes X-Request-Id', refused.headers.get('x-request-id'), 'conf-req-0002')
   // wrong secret → 401
   const forged = signJwt({ sub: 'x', type: 'service' }, 'wrong-secret-wrong-secret-wrong!')
   c.status('svc: forged token 401', await call('GET', '/v1/events', { headers: { Authorization: `Bearer ${forged}`, 'X-Tenant-ID': 'acme' } }), 401)

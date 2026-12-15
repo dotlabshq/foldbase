@@ -5,11 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 
 	"github.com/dotlabshq/foldbase/internal/dialect"
+	"github.com/dotlabshq/foldbase/internal/obs"
 )
 
 // Registry holds _projections + _policies in memory. Registry membership IS the
@@ -67,7 +67,7 @@ func (r *Registry) Reload() error {
 		if reservedTable(d.Table) {
 			// Stored by a version that accepted it. Never fold into it: a
 			// rebuild would delete from that table.
-			log.Printf("[foldbase] projection %s ignored: its table %s is reserved; register it again without that table", d.Name, d.Table)
+			obs.Warnf("projection %s ignored: its table %s is reserved; register it again without that table", d.Name, d.Table)
 			continue
 		}
 		d.Rev = revOf(&d)

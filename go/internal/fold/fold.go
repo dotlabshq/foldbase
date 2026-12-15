@@ -33,11 +33,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 
 	"github.com/dotlabshq/foldbase/internal/dialect"
+	"github.com/dotlabshq/foldbase/internal/obs"
 	"github.com/dotlabshq/foldbase/internal/readmodel"
 	"github.com/dotlabshq/foldbase/internal/store"
 )
@@ -101,7 +101,7 @@ func Init(db *dialect.Conn) error {
 		return fmt.Errorf("fold checkpoints: seed: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
-		log.Printf("[foldbase] fold checkpoints created: %d tenant(s) start at their log head; their views are rebuilt once", n)
+		obs.Infof("fold checkpoints created: %d tenant(s) start at their log head; their views are rebuilt once", n)
 	}
 	return nil
 }
@@ -244,7 +244,7 @@ func (f *Folder) Sweep() (int, error) {
 	for _, tenant := range tenants {
 		did, err := f.rebuildStale(tenant)
 		if err != nil {
-			log.Printf("[foldbase] sweep: tenant=%q: %s", tenant, dialect.LogText(err))
+			obs.Errorf("sweep: tenant=%q: %s", tenant, dialect.LogText(err))
 			continue
 		}
 		if did {
@@ -269,9 +269,9 @@ func (f *Folder) Kick() {
 		for {
 			n, err := f.Sweep()
 			if err != nil {
-				log.Printf("[foldbase] sweep: %s", dialect.LogText(err))
+				obs.Errorf("sweep: %s", dialect.LogText(err))
 			} else if n > 0 {
-				log.Printf("[foldbase] sweep: rebuilt the stale views of %d tenant(s)", n)
+				obs.Infof("sweep: rebuilt the stale views of %d tenant(s)", n)
 			}
 			f.mu.Lock()
 			if !f.again {
@@ -555,6 +555,7 @@ func (f *Folder) rebuildLocked(t *tenantState, tenant string, targets []*readmod
 	}
 	t.noteSkipped(others)
 	t.noteBuilt(targets)
+	obs.Rebuilds.Inc()
 	return replayed + n, skipped + sk, nil
 }
 
@@ -604,8 +605,9 @@ func (f *Folder) run(op, tenant string, lock bool, fn func(*dialect.Tx, badSet) 
 		})
 		var de *dataError
 		if errors.As(err, &de) && !bad[de.badFold] {
-			log.Printf("[foldbase] %s: tenant=%q skipping projection %s at globalSeq %d: %s",
+			obs.Warnf("%s: tenant=%q skipping projection %s at globalSeq %d: %s",
 				op, tenant, de.proj, de.seq, dialect.LogText(de.err))
+			obs.FoldSkipped.Inc()
 			bad[de.badFold] = true
 			continue
 		}
@@ -626,7 +628,8 @@ func apply(tx *dialect.Tx, def *readmodel.ProjectionDef, e store.StoredEvent, ba
 	}
 	var fe *readmodel.FoldError
 	if errors.As(err, &fe) {
-		log.Printf("[foldbase] fold: tenant=%q skipping %s at globalSeq %d (stream %q): %v",
+		obs.FoldSkipped.Inc()
+		obs.Warnf("fold: tenant=%q skipping %s at globalSeq %d (stream %q): %v",
 			e.Tenant, e.Type, e.GlobalSeq, e.StreamID, err)
 		return true, nil
 	}

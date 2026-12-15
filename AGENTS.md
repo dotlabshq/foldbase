@@ -3,13 +3,13 @@
 Operating manual for AI coding agents. Read this before wiring an app to
 foldbase or changing it. Companion: [README.md](./README.md) (usage, curl
 quickstart) · [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) (layout) ·
-[docs/adr/](./docs/adr/README.md) (decisions 001–018).
+[docs/adr/](./docs/adr/README.md) (decisions 001–019).
 
 ## What this is
 
 The append-only event log + its folded read models + one generic, policy-gated
 query endpoint. **Contract-first**: [openapi.yaml](./openapi.yaml) is the
-source of truth; the [conformance suite](./conformance/run.mjs) (134 HTTP
+source of truth; the [conformance suite](./conformance/run.mjs) (143 HTTP
 checks) locks behavior against the shipped implementation:
 
 - **Go** (`go/`) — the sole backend and released binary. `database/sql`, no ORM
@@ -80,7 +80,7 @@ schemas — prefer it over hand-written wire defs.
 
 ```bash
 just build-go && just test-go     # binary + Go unit tests
-just conformance                  # Go must green all 134 checks
+just conformance                  # Go must green all 143 checks
 just test-all                     # + TS & Python client smokes
 just dev-web                      # taskboard UI on :4000 (own sibling, file db)
 just release-docker <tag>         # ghcr.io/dotlabshq/foldbase:<tag> (Go image)

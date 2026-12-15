@@ -27,6 +27,10 @@ info:
     more than 30 s, and on SIGTERM it ends event streams and finishes the
     requests in flight before it exits.
 
+    Every response carries `X-Request-Id`: the request's own when it sent one
+    matching `^[A-Za-z0-9._-]{8,128}$`, a new one otherwise. A W3C
+    `traceparent` request header is written on the log lines of its request.
+
     Deployment model: **no shared central instance.** Every app deploys its own
     foldbase as a private sibling in its bundle. The platform's own instance
     serves the platform only.
@@ -124,6 +128,27 @@ paths:
                   projections:
                     type: array
                     items: { type: string }
+
+  /metrics:
+    get:
+      operationId: metrics
+      tags: [meta]
+      security: []
+      summary: Counters and request durations, in the Prometheus text format.
+      description: |
+        Open, like `/healthz`: counts and durations by route, no tenant and no
+        data. `http_server_request_duration_seconds` (histogram; labels
+        `http_request_method`, `http_route`, `http_response_status_code`),
+        `foldbase_events_appended_total`, `foldbase_append_replays_total`,
+        `foldbase_append_conflicts_total{kind}`, `foldbase_fold_failures_total`,
+        `foldbase_fold_skipped_events_total`, `foldbase_rebuilds_total`,
+        `foldbase_sse_subscribers`. Counters start at zero on every boot.
+      responses:
+        "200":
+          description: The metrics.
+          content:
+            text/plain:
+              schema: { type: string }
 
   /v1/streams/{streamId}:
     parameters:

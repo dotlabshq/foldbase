@@ -3,11 +3,12 @@ package dialect
 import (
 	"errors"
 	"fmt"
-	"log"
 	"math/rand/v2"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/dotlabshq/foldbase/internal/obs"
 )
 
 // A SQLite database takes one writer at a time. A second one is refused with
@@ -52,7 +53,7 @@ func RetryBusy(op string, fn func() error) error {
 		err := fn()
 		if !IsBusy(err) {
 			if err == nil && attempt > 1 {
-				log.Printf("[foldbase] %s: database was locked, succeeded on attempt %d after %s",
+				obs.Warnf("%s: database was locked, succeeded on attempt %d after %s",
 					op, attempt, time.Since(start).Round(time.Millisecond))
 			}
 			return err
