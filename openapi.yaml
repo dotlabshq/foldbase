@@ -21,6 +21,12 @@ info:
     their generic query surface: **the log, the log's views, and the way to
     query them.**
 
+    Every route that reads a body answers `413 body_too_large` when the body
+    is over its limit (see the `BodyTooLarge` response). The server stops
+    reading a request whose headers take more than 10 s or whose body takes
+    more than 30 s, and on SIGTERM it ends event streams and finishes the
+    requests in flight before it exits.
+
     Deployment model: **no shared central instance.** Every app deploys its own
     foldbase as a private sibling in its bundle. The platform's own instance
     serves the platform only.
@@ -177,6 +183,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/BodyTooLarge" }
         "409":
           description: >
             `concurrency_conflict`: the stream is not at `expectedVersion`.
@@ -607,6 +614,20 @@ components:
       schema: { type: string }
 
   responses:
+    BodyTooLarge:
+      description: >
+        The request body is larger than this server accepts: MAX_BODY_BYTES
+        (default 8 MiB) for an append, 1 MiB for every other body. The body is
+        not read past the limit and nothing is written.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, limit]
+            properties:
+              error: { type: string, const: body_too_large }
+              limit: { type: integer, description: The limit in bytes. }
+              message: { type: string }
     BadRequest:
       description: Malformed body, unknown/forbidden column, invalid operator, or missing tenant.
       content:

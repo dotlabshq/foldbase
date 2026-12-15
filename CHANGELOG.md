@@ -86,8 +86,22 @@ and a token pinned to one tenant can no longer change definitions.
   large for an `integer` column is no longer stored rounded, the event is
   skipped (`projected: false`). JavaScript clients still round such numbers
   themselves: send them as strings.
-- Conformance: 23 new checks (definitions across tenants, pinned tokens,
-  reserved tables, idempotent append, exact numbers), 131 in all.
+- **The HTTP server is hardened** (#18). Requests have time limits: 10 s for
+  the headers, 30 s for the whole request, 120 s for an idle connection, and a
+  write timeout (`HTTP_WRITE_TIMEOUT`, default 60 s) that does not apply to
+  `/v1/subscribe` or to the calls that rebuild before they answer. A body over
+  its limit answers the new `413 body_too_large` and is not read:
+  `MAX_BODY_BYTES` (default 8 MiB) for an append, 1 MiB for everything else.
+  On SIGTERM the server stops accepting, ends event streams (clients
+  reconnect from their cursor), lets requests in flight finish for up to
+  `SHUTDOWN_TIMEOUT` (default 8 s) and exits 0. A query that waits for a
+  stale view's rebuild longer than the write timeout loses its connection;
+  the rebuild completes and the next query reads the view.
+- **A failed boot migration fails the boot.** The `events.stream_type`
+  migration ignored every error; it now ignores only "the column already
+  exists".
+- Conformance: 26 new checks (definitions across tenants, pinned tokens,
+  reserved tables, idempotent append, exact numbers, body limits), 134 in all.
 
 ## 0.6.1
 

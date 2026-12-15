@@ -4,12 +4,14 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/dotlabshq/foldbase/internal/auth"
@@ -45,6 +47,59 @@ type App struct {
 	db    dbExec
 	fold  *fold.Folder
 	bus   *bus.Bus
+	mux   http.Handler
+	// maxBody caps an append's body (MAX_BODY_BYTES); every other body is
+	// capped at smallBody.
+	maxBody int64
+	// done is closed by Drain: streams end so a shutdown can finish.
+	done     chan struct{}
+	doneOnce sync.Once
+}
+
+// DefaultMaxBody is the append body limit when MAX_BODY_BYTES is not set.
+const DefaultMaxBody = 8 << 20
+
+// smallBody caps a query, a definition and an admin call.
+const smallBody = 1 << 20
+
+func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.mux.ServeHTTP(w, r) }
+
+// Drain ends the open event streams (their clients reconnect from their
+// cursor). Call it before http.Server.Shutdown, which waits for every open
+// connection and would otherwise wait for a stream that never ends.
+func (a *App) Drain() { a.doneOnce.Do(func() { close(a.done) }) }
+
+// MaxBody is the append body limit in force.
+func (a *App) MaxBody() int64 { return a.maxBody }
+
+// maxBodyFromEnv reads MAX_BODY_BYTES; unset, empty or not a positive number
+// is the default.
+func maxBodyFromEnv() int64 {
+	if n, err := strconv.ParseInt(os.Getenv("MAX_BODY_BYTES"), 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return DefaultMaxBody
+}
+
+// tooLarge answers 413 when err is a body cut off at its limit.
+func tooLarge(w http.ResponseWriter, err error) bool {
+	var mbe *http.MaxBytesError
+	if !errors.As(err, &mbe) {
+		return false
+	}
+	writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+		"error": "body_too_large", "limit": mbe.Limit,
+		"message": "the request body is larger than this server accepts",
+	})
+	return true
+}
+
+// unbounded lifts the server's write and read deadlines from one response: an
+// event stream, or a call that rebuilds a view before it answers.
+func unbounded(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	_ = rc.SetReadDeadline(time.Time{})
 }
 
 // dbExec is the minimal SQL surface the read-model engine needs.
@@ -52,8 +107,9 @@ type dbExec = readmodel.SQLDB
 
 // New builds the http.Handler.
 // fold.Init must have run on db.
-func New(st *store.Store, reg *readmodel.Registry, db *dialect.Conn) http.Handler {
-	a := &App{store: st, reg: reg, db: db, fold: fold.New(db, reg), bus: bus.New()}
+func New(st *store.Store, reg *readmodel.Registry, db *dialect.Conn) *App {
+	a := &App{store: st, reg: reg, db: db, fold: fold.New(db, reg), bus: bus.New(),
+		maxBody: maxBodyFromEnv(), done: make(chan struct{})}
 	a.fold.Kick() // views left stale by an upgrade or an interrupted sweep
 	mux := http.NewServeMux()
 
@@ -70,7 +126,8 @@ func New(st *store.Store, reg *readmodel.Registry, db *dialect.Conn) http.Handle
 	mux.HandleFunc("POST /admin/reload", a.withAuth(a.adminReload))
 	mux.HandleFunc("POST /admin/rebuild", a.withAuth(a.adminRebuild))
 
-	return logging(mux)
+	a.mux = logging(mux)
+	return a
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -90,6 +147,11 @@ type authedHandler func(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 // withAuth resolves the trust boundary once and hands the result to the handler.
 func (a *App) withAuth(h authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		limit := int64(smallBody)
+		if r.Pattern == "POST /v1/streams/{streamId}" {
+			limit = a.maxBody
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		res, aerr := auth.Resolve(r)
 		if aerr != nil {
 			writeJSON(w, aerr.Status, map[string]any{"error": aerr.Message})
@@ -179,6 +241,9 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 	}
 	var body appendBody
 	if err := store.DecodeExact(r.Body, &body); err != nil {
+		if tooLarge(w, err) {
+			return
+		}
 		writeJSON(w, 400, map[string]any{"error": "invalid_append", "message": "body must be a JSON object"})
 		return
 	}
@@ -311,6 +376,7 @@ func (a *App) subscribe(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
+	unbounded(w) // a stream has no deadline; Drain ends it on shutdown
 	typeFilter := r.URL.Query().Get("type")
 	from := int64(0)
 	if q := r.URL.Query().Get("fromGlobalSeq"); q != "" {
@@ -379,6 +445,8 @@ func (a *App) subscribe(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 		select {
 		case <-r.Context().Done():
 			return
+		case <-a.done: // shutting down; the client reconnects from its cursor
+			return
 		case <-over: // fell behind → end; client reconnects and catches up
 			return
 		case <-ticker.C:
@@ -419,7 +487,9 @@ func (a *App) readAll(w http.ResponseWriter, r *http.Request, res *auth.Resolved
 
 func (a *App) query(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
 	var body map[string]any
-	_ = store.DecodeExact(r.Body, &body) // numbers in filters stay exact
+	if tooLarge(w, store.DecodeExact(r.Body, &body)) { // numbers in filters stay exact
+		return
+	}
 	if body == nil {
 		body = map[string]any{}
 	}
@@ -453,9 +523,13 @@ func (a *App) putProjection(w http.ResponseWriter, r *http.Request, res *auth.Re
 	}
 	var def readmodel.ProjectionDef
 	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
+		if tooLarge(w, err) {
+			return
+		}
 		writeErr(w, 400, "invalid_definition")
 		return
 	}
+	unbounded(w) // a new or changed definition rebuilds before this answers
 	if err := a.reg.SaveProjection(&def); err != nil {
 		mapReadModelErr(w, r, res, "save projection "+strconv.Quote(def.Name), err)
 		return
@@ -490,6 +564,9 @@ func (a *App) putPolicy(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 	}
 	var def readmodel.PolicyDef
 	if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
+		if tooLarge(w, err) {
+			return
+		}
 		writeErr(w, 400, "invalid_definition")
 		return
 	}
@@ -511,6 +588,7 @@ func (a *App) adminReload(w http.ResponseWriter, r *http.Request, res *auth.Reso
 		writeErr(w, 403, "a token pinned to one tenant cannot change definitions")
 		return
 	}
+	unbounded(w)
 	if err := a.reg.Reload(); err != nil {
 		fail(w, r, res, "reload definitions", err)
 		return
@@ -530,7 +608,10 @@ func (a *App) adminRebuild(w http.ResponseWriter, r *http.Request, res *auth.Res
 	var body struct {
 		Name string `json:"name"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if tooLarge(w, json.NewDecoder(r.Body).Decode(&body)) {
+		return
+	}
+	unbounded(w) // a rebuild takes as long as the tenant's log is
 	var names []string
 	what := "every projection"
 	if body.Name != "" {

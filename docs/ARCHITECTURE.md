@@ -24,7 +24,7 @@ polyglot.
 |---|---|
 | `openapi.yaml` | The v1 contract. Every impl + client targets it. |
 | `docs/adr/` | Decisions 001–013 (contract-first, auth, planes, tenant scoping, no-bypass, Go/no-ORM, clients, stream_type, realtime, postgres, TS retirement, libsql, Flect binding). |
-| `conformance/` | `run.mjs` (131 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
+| `conformance/` | `run.mjs` (134 checks) + `realtime.mjs` (13 checks) — boot a server binary and assert the contract over HTTP. The behavior lock. |
 | `go/` | The sole backend (ADR-011) — one static, CGO-free binary, `database/sql`, no ORM (ADR-006). Internals below. |
 | `go/internal/{store,readmodel}` | Event-log repo + the mode-A rules/query engine. |
 | `go/internal/dialect` | The thin storage adapter — SQLite / libsql / PostgreSQL: placeholder rewrite, type map, DDL, introspection (ADR-010/012). |
@@ -39,6 +39,9 @@ polyglot.
 | Var | Meaning |
 |---|---|
 | `PORT` | listen port (default 3001) |
+| `MAX_BODY_BYTES` | largest append body, in bytes (default 8388608 = 8 MiB); over it → `413 body_too_large`. Every other body is capped at 1 MiB |
+| `HTTP_WRITE_TIMEOUT` | seconds a response may take (default 60; 0 = no limit). Not applied to `/v1/subscribe` or to calls that rebuild before answering |
+| `SHUTDOWN_TIMEOUT` | seconds a SIGTERM waits for requests in flight (default 8, under docker's 10 s stop grace) |
 | `DB_URL` | `postgres://…` (pgx) · `libsql://…` / `http(s)://` / `ws(s)://` (Turso/sqld) · `flect://<binding>` (a Flect database binding, ADR-013) · `:memory:` / `file:…` (embedded SQLite) |
 | `FOLDBASE_AUTH` | `none` \| `service-jwt` \| `user-jwt` (ADR-002) |
 | `FOLDBASE_JWT_SECRET` | HS256 realm secret (a secured mode needs it or `FOLDBASE_JWKS_URI`); a bare `JWT_SECRET` is a deprecated fallback |
@@ -60,14 +63,14 @@ polyglot.
 
 ```bash
 just gate               # unit + conformance + realtime — the Spek oracle
-just conformance        # the 131 contract checks (embedded SQLite)
+just conformance        # the 134 contract checks (embedded SQLite)
 just conformance-pg     # the same checks against a real PostgreSQL
 just conformance-libsql # the same checks against a real Turso/sqld
 just test-all        # conformance + realtime + TS & Python client + subscribe smokes
 just dev-web         # taskboard demo UI → http://localhost:4000
 ```
 
-Current status: the Go backend greens **all 131 conformance checks** on embedded
+Current status: the Go backend greens **all 134 conformance checks** on embedded
 SQLite (0.6.0 added 21 checks about tokens), greened the first 105 of them on
 real PostgreSQL, and greened the 87 earlier checks on real Turso/sqld (not
 re-run for 0.6.0; the new checks are about tokens, not storage), plus the 13 realtime checks; both client SDKs

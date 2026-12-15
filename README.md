@@ -315,6 +315,9 @@ and the server warns at boot. Rename it to `FOLDBASE_JWT_SECRET`; the bare
 | Var | Meaning |
 |---|---|
 | `PORT` | listen port (default 3001) |
+| `MAX_BODY_BYTES` | largest append body, in bytes (default 8388608 = 8 MiB); over it → `413 body_too_large`. Every other body is capped at 1 MiB |
+| `HTTP_WRITE_TIMEOUT` | seconds a response may take (default 60; 0 = no limit). Not applied to `/v1/subscribe` or to calls that rebuild before answering |
+| `SHUTDOWN_TIMEOUT` | seconds a SIGTERM waits for requests in flight (default 8, under docker's 10 s stop grace) |
 | `DB_URL` | `postgres://…` \| `libsql://…` / `http://sqld:8080` \| `flect://<binding>` \| `:memory:` \| `file:<path>` (default `:memory:`) |
 | `FLECT_BROKER_URL`, `FLECT_TOKEN` | set by Flect in the container; a `flect://` DB_URL resolves its binding with them (ADR-013) |
 | `FOLDBASE_AUTH` | `none` \| `service-jwt` \| `user-jwt` |

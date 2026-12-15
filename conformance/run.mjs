@@ -316,6 +316,15 @@ async function suiteNone(call, c) {
     raw: `{"expectedVersion":0,"events":[{"type":"BigSeen","streamId":"big2","actor":"t","payload":{"n":123456789012345678901234567890}}]}` })
   c.ok('none: an integer the column cannot hold is skipped, not rounded', bigSkip.status === 200 && bigSkip.text.includes('"projected":false') && bigSkip.text.includes('"n":123456789012345678901234567890'))
 
+  // a body over the limit is refused, not read (#18): 8 MiB for an append by
+  // default (MAX_BODY_BYTES), 1 MiB for everything else
+  const bigAppend = await call('POST', '/v1/streams/toolarge', { headers: T,
+    raw: `{"expectedVersion":0,"events":[{"type":"NoteAdded","streamId":"toolarge","actor":"t","payload":{"text":"${'x'.repeat(8 * 1024 * 1024)}"}}]}` })
+  c.eq('none: append body over the limit → 413 body_too_large', [bigAppend.status, bigAppend.json?.error, bigAppend.json?.limit], [413, 'body_too_large', 8 * 1024 * 1024])
+  c.eq('none: the refused append wrote nothing', (await call('GET', '/v1/streams/toolarge/version', { headers: T })).json?.version, 0)
+  const bigQuery = await call('POST', '/v1/query/notes', { headers: T, raw: `{"pad":"${'x'.repeat(1024 * 1024)}"}` })
+  c.eq('none: query body over 1 MiB → 413 body_too_large', [bigQuery.status, bigQuery.json?.error], [413, 'body_too_large'])
+
   // a projection may not fold into the log or a system table: a rebuild
   // deletes the tenant's rows from its table
   const logBefore = (await call('GET', '/v1/events', { headers: T })).json?.length
