@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -507,5 +508,65 @@ func TestFoldbaseJWTSecretWinsOverBare(t *testing.T) {
 	mustReject(t, bare, "token signed with the bare JWT_SECRET when FOLDBASE_JWT_SECRET is set")
 	if w := DeprecationWarning(); w != "" {
 		t.Fatalf("no warning when FOLDBASE_JWT_SECRET is set, got %q", w)
+	}
+}
+
+func TestJWKSDefaults(t *testing.T) {
+	clear := func() {
+		for _, k := range []string{"FOLDBASE_JWKS_URI", "FOLDBASE_JWT_ISSUER"} {
+			os.Unsetenv(k)
+		}
+	}
+	t.Setenv("FOLDBASE_JWKS_URI", "")
+	t.Setenv("FOLDBASE_JWT_ISSUER", "")
+	t.Setenv("FOLDBASE_JWT_SECRET", "")
+	t.Setenv("JWT_SECRET", "")
+	t.Setenv("FOLDBASE_AUTH", "service-jwt")
+	t.Setenv("AUTH_SERVICE_URL", "http://auth:3000/")
+	t.Setenv("APP_PUBLIC_URL", "https://realm.example/")
+
+	// Set but empty: no key set, no issuer.
+	if jwksURI() != "" || jwtIssuer() != "" {
+		t.Fatalf("empty values must turn the defaults off: %q %q", jwksURI(), jwtIssuer())
+	}
+
+	clear()
+	if got := jwtIssuer(); got != "https://realm.example" {
+		t.Fatalf("issuer default: %q", got)
+	}
+	if got := jwksURI(); got != "http://auth:3000/api/.well-known/jwks.json" {
+		t.Fatalf("jwks default: %q", got)
+	}
+	if err := AssertConfig(); err != nil {
+		t.Fatalf("defaults must be a valid configuration: %v", err)
+	}
+
+	// An address that already names /api.
+	t.Setenv("AUTH_SERVICE_URL", "http://auth:3000/api")
+	if got := jwksURI(); got != "http://auth:3000/api/.well-known/jwks.json" {
+		t.Fatalf("jwks default from an /api address: %q", got)
+	}
+
+	// No issuer: no default key set, so nothing new is required.
+	t.Setenv("APP_PUBLIC_URL", "")
+	if jwksURI() != "" {
+		t.Fatalf("no issuer, no default key set: %q", jwksURI())
+	}
+
+	// A server that does not ask for tokens is as before.
+	t.Setenv("APP_PUBLIC_URL", "https://realm.example")
+	for _, m := range []string{"none", ""} {
+		t.Setenv("FOLDBASE_AUTH", m)
+		if jwksURI() != "" {
+			t.Fatalf("FOLDBASE_AUTH=%q must not get a default key set", m)
+		}
+	}
+
+	// Explicit values win.
+	t.Setenv("FOLDBASE_AUTH", "service-jwt")
+	t.Setenv("FOLDBASE_JWKS_URI", "https://other.example/jwks.json")
+	t.Setenv("FOLDBASE_JWT_ISSUER", "https://other.example")
+	if jwksURI() != "https://other.example/jwks.json" || jwtIssuer() != "https://other.example" {
+		t.Fatalf("explicit values must win: %q %q", jwksURI(), jwtIssuer())
 	}
 }
