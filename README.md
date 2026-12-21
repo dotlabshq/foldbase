@@ -422,3 +422,7 @@ The published image is the Go binary on `distroless/static`, running as uid
 65532 — no shell, no package manager, no libc, because a CGO-free build needs
 none. `just release-docker <tag>` pushes one manifest covering `linux/amd64`
 and `linux/arm64`; both are cross-compiled natively rather than emulated.
+
+## License
+
+MIT. See [LICENSE](./LICENSE).

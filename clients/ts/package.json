@@ -1,6 +1,7 @@
 {
   "name": "@baseworks/foldbase",
   "version": "0.3.0",
+  "license": "MIT",
   "description": "TypeScript client for foldbase — append, query, and typed projection authoring over HTTP. Zod only; no drizzle, no libsql.",
   "repository": {
     "type": "git",
@@ -22,7 +23,8 @@
   "files": [
     "dist",
     "src",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsup",

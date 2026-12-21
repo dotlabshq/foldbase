@@ -160,4 +160,4 @@ assertions) need no server; `just verify` runs all three before a publish.
 
 ## License
 
-UNLICENSED — internal Baseworks package.
+MIT. See [LICENSE](./LICENSE).

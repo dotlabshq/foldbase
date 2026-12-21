@@ -7,6 +7,7 @@ name = "foldbase"
 version = "0.1.0"
 description = "Python client for foldbase — append, query, and definitions over HTTP. Dependency-free."
 requires-python = ">=3.9"
+license = {text = "MIT"}
 dependencies = []
 
 [project.optional-dependencies]
