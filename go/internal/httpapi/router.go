@@ -223,7 +223,22 @@ func (a *App) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "service": "foldbase", "projections": names})
 }
 
+// logReader lets a caller read the raw log only with a service token (or in
+// none mode): the same gate as append and subscribe. A user token is
+// query-only — its reads go through projections and their policies, which do
+// not cover the log (ADR-005).
+func logReader(w http.ResponseWriter, res *auth.Resolved) bool {
+	if !res.CanWrite {
+		writeErr(w, 403, "reading the event log requires a service token")
+		return false
+	}
+	return true
+}
+
 func (a *App) streamVersion(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
+	if !logReader(w, res) {
+		return
+	}
 	v, err := a.store.StreamVersion(res.Tenant, r.PathValue("streamId"))
 	if err != nil {
 		fail(w, r, res, "stream version", err)
@@ -350,6 +365,9 @@ func (a *App) append(w http.ResponseWriter, r *http.Request, res *auth.Resolved)
 }
 
 func (a *App) readStream(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
+	if !logReader(w, res) {
+		return
+	}
 	from := int64(0)
 	if q := r.URL.Query().Get("fromVersion"); q != "" {
 		from, _ = strconv.ParseInt(q, 10, 64)
@@ -363,6 +381,9 @@ func (a *App) readStream(w http.ResponseWriter, r *http.Request, res *auth.Resol
 }
 
 func (a *App) byCorrelation(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
+	if !logReader(w, res) {
+		return
+	}
 	evs, err := a.store.ReadByCorrelation(res.Tenant, r.PathValue("correlationId"), readLimit(r.URL.Query().Get("limit")))
 	if err != nil {
 		fail(w, r, res, "read by correlation", err)
@@ -485,6 +506,9 @@ func (a *App) subscribe(w http.ResponseWriter, r *http.Request, res *auth.Resolv
 
 // readAll pages the tenant log; ?type= narrows to one stream category.
 func (a *App) readAll(w http.ResponseWriter, r *http.Request, res *auth.Resolved) {
+	if !logReader(w, res) {
+		return
+	}
 	from := int64(0)
 	if q := r.URL.Query().Get("fromGlobalSeq"); q != "" {
 		from, _ = strconv.ParseInt(q, 10, 64)

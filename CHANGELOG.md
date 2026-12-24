@@ -3,6 +3,21 @@
 The TypeScript client has its own changelog: [clients/ts/CHANGELOG.md](./clients/ts/CHANGELOG.md).
 This file starts at 0.6.0; earlier releases are described in their commits.
 
+## 0.8.1
+
+**Security fix — upgrade if you run `FOLDBASE_AUTH=user-jwt`.** See the
+[security advisory for 0.8.1](https://github.com/dotlabshq/foldbase/security/advisories).
+`none` and `service-jwt` are not affected.
+
+- **The event log needs a service token.** In `user-jwt` mode a signed-in
+  user could read their own organization's raw event log
+  (`GET /v1/events`, `GET /v1/streams/{streamId}`, its `/version`, and
+  `GET /v1/events/by-correlation/{correlationId}`), past the select policies
+  that apply to queries. These routes now answer 403 to a user token, as
+  `subscribe` and append already did. User tokens are query-only, as
+  documented (ADR-005, amended). Other organizations' data was never
+  reachable.
+
 ## 0.8.0
 
 The views are folded in log order, exactly once, a rebuild is atomic, and a

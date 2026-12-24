@@ -241,6 +241,7 @@ paths:
                 items: { $ref: "#/components/schemas/StoredEvent" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /v1/streams/{streamId}/version:
     parameters:
@@ -263,6 +264,7 @@ paths:
                   version: { type: integer, minimum: 0 }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /v1/events:
     parameters:
@@ -295,6 +297,7 @@ paths:
                 items: { $ref: "#/components/schemas/StoredEvent" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /v1/events/by-correlation/{correlationId}:
     parameters:
@@ -320,6 +323,7 @@ paths:
                 items: { $ref: "#/components/schemas/StoredEvent" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /v1/subscribe:
     parameters:

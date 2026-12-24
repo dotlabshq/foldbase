@@ -272,7 +272,7 @@ FOLDBASE_AUTH = none | service-jwt | user-jwt
 |---|---|---|
 | `none` | trusted internal / dev | `X-Tenant-ID` header |
 | `service-jwt` | backend services only (`type:"service"` token) | `X-Tenant-ID` (required; token `org_id` pins it) |
-| `user-jwt` | services (full) + end users (query-only) | user token's `org_id` claim |
+| `user-jwt` | services (full) + end users (query-only: no log reads, appends or control plane) | user token's `org_id` claim |
 
 A secured mode without `FOLDBASE_JWT_SECRET` or `FOLDBASE_JWKS_URI`, or
 production without an explicit mode, **refuses to boot**. Control-plane routes

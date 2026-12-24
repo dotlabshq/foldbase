@@ -25,6 +25,13 @@ do on the data plane must be pinned down.
    flow through the owning app, which enforces domain invariants. A write-
    policy design (stream ownership, event-type grants) is future work and out
    of scope for v1.
+3. **The raw log is for service tokens.** Select policies cover queries
+   (`POST /v1/query/{name}`), not the log. Reading events — `GET /v1/events`,
+   `GET /v1/streams/{streamId}`, `GET /v1/streams/{streamId}/version`,
+   `GET /v1/events/by-correlation/{correlationId}` and `GET /v1/subscribe` —
+   requires a service token (or `none` mode), as appending does; a user token
+   gets 403. *No bypass* therefore holds for every read a user token can
+   make. (Amended in 0.8.1: before it, only subscribe and append checked.)
 
 ## Consequences
 

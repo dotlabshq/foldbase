@@ -440,6 +440,16 @@ async function suiteUserJwt(call, c) {
   c.status('user: append forbidden 403', await call('POST', '/v1/streams/x', { body: appendBody('x', 0, 'NoteAdded', { owner: 'u1', text: 'no', createdAt: 1 }), headers: U }), 403)
   // user token control plane → 403 (ADR-003)
   c.status('user: control-plane forbidden 403', await call('PUT', '/v1/projections', { body: STATS_DEF, headers: U }), 403)
+  // the raw log is for service tokens: policies cover queries, not the log (ADR-005)
+  for (const [what, path] of [
+    ['read all', '/v1/events'],
+    ['read stream', '/v1/streams/n2'],
+    ['by correlation', '/v1/events/by-correlation/any'],
+    ['stream version', '/v1/streams/n2/version'],
+  ]) {
+    c.status(`user: ${what} forbidden 403`, await call('GET', path, { headers: U }), 403)
+    c.status(`user: ${what} with a service token ok`, await call('GET', path, { headers: S }), 200)
+  }
 
   // service role policy: service reading WITHOUT end-user context sees all rows
   const svcRead = await call('POST', '/v1/query/notes', { body: {}, headers: { ...S, 'X-Auth-Role': 'service' } })
